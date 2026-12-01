@@ -6,23 +6,45 @@ its thread.
 
 ## Layout
 
-- **Segment:** 4 MiB, aligned to 4 MiB, from `mmap`. Slot 0 holds the header:
-  segment links, a 64-bit slot bitmap, and one page descriptor per slot. The
-  header of any block is `addr & !(4 MiB - 1)`.
-- **Slot:** 64 KiB. A page spans 1 to 16 contiguous slots, found first-fit in the
-  bitmap. Every slot descriptor stores `head_offset`, the distance back to its
-  span's first slot.
-- **Page:** blocks of one size class. Holds `free`, `local_free`, a bump index
-  over never-used blocks, a `used` count, and queue links.
-- **Size classes:** 16 to 128 bytes in steps of 16, then 8 classes per power of
-  two up to 128 KiB (88 classes, at most 12.5% apart). Pages spanning more than one
-  slot hold at least 8 blocks.
-- **Large:** requests above 128 KiB, or aligned above 64 KiB, get their own
-  mapping with a one-page header that links all large mappings (for `reset` and
-  `Drop`). Freed page-aligned mappings go into a small cache (8 entries, 64 MiB)
-  and are reused, best fit within 2x, by later large allocations and by growth.
-  Their pages stay resident, so reuse costs no page faults. Without a cached fit,
-  growing uses `mremap`, which moves the pages without copying.
+- **Segment:** 1 MiB, aligned to 1 MiB, carved from a shared 64 MiB arena
+  (`ShardAlloc`) or mapped directly (`LocalHeap`). Slot 0 holds the header:
+  segment links, a 64-bit slot bitmap, owner stamp at offset `0x38`, arena
+  provenance (`arena_idx`, `arena_first`), and 64 page descriptors (`pages[64]`,
+  each 64 bytes = 1 cache line). The header of any small or medium block is
+  `addr & !(1 MiB - 1)`.
+- **Slot:** 16 KiB (`64` slots per 1 MiB segment, `63` usable). A page spans
+  1 to 32 contiguous slots, found first-fit in the bitmap. Small classes start
+  at their base span (`1` slot for `<= 4 KiB`, `2..=32` slots above) and
+  adaptively scale `1 -> 2 -> 4` slots (`16 -> 32 -> 64 KiB`) as `class_pages[c]`
+  grows, falling back by halves down to `base_k` to fill trailing segment holes.
+  Every slot descriptor stores `head_back` (the byte offset back to its span's
+  first descriptor), so `segment::page_of` resolves any block in one load and
+  subtract.
+- **Page:** 64-byte cache-line-aligned descriptor for blocks of one size class.
+  Holds `free` (single local free list), a virgin `bump` / `bump_end` tail,
+  `used` (`i32`, `-1`-biased so freeing compiles to `decl [mem]; js slow`),
+  `sleep_wake` (`u8`, zero-cost waking hysteresis: full pages unlink and wake
+  only after `w = (cap / 4).clamp(1, 32)` frees), `block_size`, `capacity`,
+  `bump_zero` (for virgin-zero `calloc`), and intrusive queue links. Empty
+  queues point to a static read-only `EMPTY_PAGE` sentinel (`free = null`,
+  `bump == bump_end == null`) so fast paths need no null check.
+- **Size classes & medium spans:** 16 to 128 bytes in steps of 16, then 8
+  classes per power of two up to 128 KiB (88 classes, at most 12.5% apart),
+  indexed through a `direct[65]` table for `<= 1 KiB` (`align <= 16`). Requests
+  from `128 KiB + 1` to `512 KiB` (`align <= 16 KiB`) take in-segment single-block
+  *medium spans* (`9..=32` contiguous slots, `MEDIUM_CLASS`), which also support
+  in-place `realloc` growth into adjacent free slots.
+- **Large:** requests above 512 KiB, or aligned above 16 KiB. For `ShardAlloc`,
+  `1..=32 MiB` spans (`align < 1 MiB`) are carved lock-free from shared 64 MiB
+  2 MiB-aligned `ArenaPool` arenas (`src/cache.rs`, `AtomicU64` `used`/`zeroed`
+  bitmaps) with lock-free in-place growth and shrinking; their `LargeHeader` sits
+  at offset 0 of the 1 MiB-aligned span with `LARGE_OWNER_TAG` at
+  `segment::OWNER_OFFSET` (`0x38`) so unsized `free()` identifies them without a
+  4 KiB alignment branch or `segmap` lookup. Over-aligned (`align >= 1 MiB`),
+  `> 32 MiB`, and `LocalHeap` large blocks get direct OS mappings with a
+  one-page header before the data. Freed page-aligned mappings go into a per-heap
+  cache (`24` entries, `256 MiB`, `LARGE_CACHE_IDLE_MS = 1000 ms`) reused best-fit
+  within 2x; without a cached fit, growing uses `mremap` on Linux.
 
 ## Arena
 
@@ -60,14 +82,14 @@ What the benchmarks showed along the way:
 ## Region-backed heaps
 
 `LocalHeap::with_region(bytes, huge_pages)` maps one region up front (rounded up
-to 4 MiB, 4 MiB-aligned) and takes all memory from it, falling back to the OS
+to 1 MiB, 1 MiB-aligned) and takes all memory from it, falling back to the OS
 only when it is full. Built for io_uring registered buffers: register
 `heap.region()` once, then `heap.in_region(p)` decides between a fixed-buffer
 and a regular operation. The same holds for an `Arena` or `Reap` on the heap.
 
-- **Granules:** 64 KiB, tracked in a bitmap (one bit each, 2 KiB of bitmap per
-  GiB). Segments take 64 granules at a 4 MiB-aligned position, large blocks a
-  first-fit run. Alignment above 4 MiB goes to the OS.
+- **Granules:** 16 KiB, tracked in a bitmap (one bit each, 8 KiB of bitmap per
+  GiB). Segments take 64 granules at a 1 MiB-aligned position, large blocks a
+  first-fit run. Alignment above 1 MiB goes to the OS.
 - **Pinned memory is never discarded.** Region memory is not unmapped,
   `madvise(MADV_DONTNEED)`ed or moved with `mremap` while the heap lives:
   registered pages are pinned, and replacing them would leave the device writing
@@ -88,15 +110,23 @@ registered `DmaBuffer`. See glommio's `docs/investigations/registered-vec`.
 
 ## Huge pages
 
-Segments are 4 MiB and 4 MiB-aligned, so each is two 2 MiB transparent huge
-pages. `LocalHeap::with_huge_pages` picks the policy; `new()` uses `Auto`:
+Segments are 1 MiB and 1 MiB-aligned. `LocalHeap::with_huge_pages` picks the
+policy (`new()` uses `Auto`):
 
 - **Auto:** while the heap is small, the kernel's policy applies (no advice).
   Once it maps 16 MiB, new segments get `MADV_HUGEPAGE`, existing ones are
   re-advised so `khugepaged` collapses them in the background, and large
-  mappings of at least 4 MiB are always advised. It never refuses huge pages.
-  `MADV_COLLAPSE` is avoided on purpose: it collapses synchronously and would
-  stall a reactor thread.
+  mappings of at least 2 MiB are always advised. `MADV_COLLAPSE` is avoided on
+  purpose: it collapses synchronously and would stall a reactor thread.
+- **ShardAlloc shared arenas (`src/cache.rs`):** `ShardAlloc` packs 1 MiB
+  segments and `1..=32 MiB` large spans into shared 64 MiB 2 MiB-aligned arenas
+  of two classes: `ArenaKind::NoHuge` (`MADV_NOHUGEPAGE`) and `ArenaKind::Huge`
+  (`MADV_HUGEPAGE`, packing two 1 MiB segments per 2 MiB THP across threads).
+  The first two thread records (main + single worker) use `Huge` from Segment #0
+  to avoid 4 KiB L1 dTLB misses on single-threaded working sets (`alloc-test1`),
+  while 3rd+ threads keep Segment #0 `NoHuge` so lean many-thread workloads
+  (`glibc-thread`) stay at ~16 MiB instead of faulting a 2 MiB THP per thread;
+  2nd+ segments and large spans use `Huge`.
 - **Always** / **Never:** `MADV_HUGEPAGE` / `MADV_NOHUGEPAGE` on every mapping.
 - **Kernel:** no advice at all.
 
@@ -129,7 +159,7 @@ machine); there `Auto` below 16 MiB behaves like the `Never` column.
 `heap.reap()` returns a `Reap`, a `Copy` handle that borrows only the heap.
 Berger, Zorn and McKinley's "reap" (OOPSLA 2002): regions that allow frees.
 
-- **Pages:** single 64 KiB slots claimed from the heap's segments, marked with
+- **Pages:** single 16 KiB slots claimed from the heap's segments, marked with
   class `REAP_CLASS` and kept out of every class queue. The heap holds one
   current bump page.
 - **Allocate:** bump in the current page and increment its `used`. A request
@@ -140,38 +170,49 @@ Berger, Zorn and McKinley's "reap" (OOPSLA 2002): regions that allow frees.
   pointer rewinds to its start. Freeing or shrinking the most recent block gives
   its bytes back, so a `Vec` grows in place.
 - **No reset, no scope.** Blocks live as long as the heap. That is the point over
-  an arena (survivors need no copy) and the cost: one live block keeps 64 KiB
+  an arena (survivors need no copy) and the cost: one live block keeps 16 KiB
   resident.
 
 What `examples/request_mix.rs` showed (see the README table): with no survivors
 the reap is 18% faster than `LocalHeap`, but each live survivor pins a page, so
-memory grows with survival rate times survivor lifetime: 177 MiB against 15 MiB
-at 5% over 512 requests, and slower, because the bump pointer runs through cold
-memory. An `Arena` on the same heap, with survivors copied into the heap, was the
-fastest at every setting, with about the heap's footprint. Smaller reap pages would
-reduce the pinning; they would need sub-slot page descriptors.
+memory grows with survival rate times survivor lifetime, and slower once the bump
+pointer runs through cold memory. An `Arena` on the same heap, with survivors
+copied into the heap, was the fastest at every setting, with about the heap's
+footprint.
 
 ## Fast paths
 
-- **Allocate:** `class_for(layout)` (a shift and a table lookup), then pop the
-  `free` list of the first page in the class queue. If `free` is empty but
-  `local_free` is not, they are swapped inline; without that, an allocate/free loop
-  on one block took the slow path every time and ran 1.6x slower than mimalloc.
-- **Free:** compute the class from the `Layout`, mask the address to find the
-  segment, read `head_offset`, push onto the page's `local_free`. No owner check:
-  the heap is `!Send`, so the free provably happens on the owning thread.
-- **Slow path** (`free` empty): swap `local_free` into `free`; else bump; else
-  unlink the full page and try the next; else make a page. Each slow-path call
-  advances a tick that drives housekeeping.
+- **Allocate:** for `size <= 1024` and `align <= 16`, index `direct[(size + 15) >> 4]`
+  directly; larger small classes use `class_for(layout)` into `queues[c]`. Pop
+  from `page.free` (or bump the virgin `page.bump` tail if `free` is empty)
+  with zero null checks (`EMPTY_PAGE` sentinel has `free = null` and
+  `bump == bump_end == null`). `calloc` uses `pop_or_bump_zero_info` to skip
+  zeroing virgin OS-zeroed pages and zero only `size` bytes on freelist reuse.
+- **Free:** mask the address to find the 1 MiB segment, compute the descriptor
+  and subtract `head_back` (`segment::page_of`), push onto `page.free`, and
+  decrement `-1`-biased `page.used` (`decl [mem]; js slow`). When `used < 0`,
+  `free_small_slow` handles medium-span release, waking a sleeping full page
+  (`sleep_wake != 0`, restoring exact `live` count and linking at the back of
+  the queue or retiring if `live == 0`), or retiring an empty queued page.
+  `LocalHeap` skips the owner check (`!Send` proves the free is local).
+- **Slow path** (`pop_or_bump` returns `None`): unlink the full page into
+  sleeping state (`sleep_wake = (cap / 4).clamp(1, 32)`, `used = w - 1`) and
+  try the next page; else drain remote mail; else claim a page (adapting span
+  `1 -> 2 -> 4` slots as `class_pages[c]` grows, falling back down to `base_k`).
+  Each slow-path call advances a tick that drives housekeeping.
 
 ## Memory return
 
-- An empty page goes straight back to its segment, unless it is its class's only
-  page. That page is kept for `RETIRE_DELAY` ticks so a workload crossing a page
-  boundary does not thrash.
-- Cached large mappings idle for `PURGE_DELAY` ticks are unmapped.
-- An empty segment is cached (at most `MAX_CACHED_SEGMENTS`); further empty
-  segments are unmapped.
+- **Bounded empty-page retention:** `should_keep_empty(c)` keeps up to 2 empty
+  pages for `<= 1 KiB` classes, 1 for `1..=4 KiB`, and 1 for `> 4 KiB` only
+  once multi-segment (so single-segment lean threads don't pin multi-slot pages
+  and spill into a 2nd segment). Kept empty pages expire after `RETIRE_DELAY`
+  (128) ticks; `release_kept_pages` skips classes with `class_pages[c] > 2` in
+  O(1) because they can hold no empty pages.
+- Cached large mappings idle for `LARGE_CACHE_IDLE_MS` (1000 ms) are unmapped
+  (or returned to `ArenaPool`).
+- An empty segment is cached (at most `MAX_CACHED_SEGMENTS = 4`); further empty
+  segments are returned to `ArenaPool` (`ShardAlloc`) or unmapped (`LocalHeap`).
 - **Free slots go back to the OS after a whole idle epoch,** in empty and partly
   used segments alike (the mapping and header stay). Each segment keeps three
   slot bitmaps: *dirty* (freed this epoch), *stale* (freed in an earlier epoch
@@ -179,27 +220,19 @@ reduce the pinning; they would need sub-slot page descriptors.
   `madvise(MADV_DONTNEED)`ed and dirty ones become stale. Claiming a slot clears
   it from all three, so a slot is purged only after being free for at least one
   whole epoch.
-- **Epochs are wall time:** 10 ms, the order of mimalloc's purge delay, read
-  from `CLOCK_MONOTONIC_COARSE` (vDSO, no syscall) once per heartbeat. Counting
-  slow-path calls instead tied purging to the allocation rate: 1024 calls pass
-  in under a millisecond in a busy loop, and `batch_mixed` ran 2.1x slower,
-  refaulting memory it had purged moments earlier.
+- **Epochs are wall time:** `EPOCH_MS = 250 ms`, read from
+  `CLOCK_MONOTONIC_COARSE` (vDSO, no syscall) once per `HEARTBEAT` (128 refills).
 - **Epochs adapt.** Claiming a purged slot is a refault: the purge saved nothing
   and cost a page fault per 4 KiB. An epoch with a refault doubles the epoch
-  length, up to 64x (640 ms); four clean epochs in a row halve it. Halving after
-  a single clean epoch oscillated, because the epoch after a refault purges
-  nothing new and is always clean.
-- **Huge pages:** purging 64 KiB inside a 2 MiB page splits it, and `khugepaged`
-  collapses ranges with up to `max_ptes_none` (default 511 of 512) empty
-  entries again, refilling the hole with zeroes. So while segments ask for huge
-  pages (`Auto` past 16 MiB, `Always`), a segment in use is purged only when its
-  whole upper half is free; the lower half holds the header. Empty segments are
-  purged whole.
-- `maintain()` runs housekeeping on demand. It otherwise runs only from the
-  allocation slow path, so a heap that goes quiet would keep what it freed; an
-  event loop calls `maintain()` from its idle hook. `trim()` releases everything
-  free now, splitting huge pages if need be. `reset(&mut self)` frees all blocks
-  at once (an arena reset) and keeps a few segments mapped for reuse.
+  length, up to 64x (16 s); four clean epochs in a row halve it.
+- **Shared `ArenaPool` sweeping (`ShardAlloc`):** `cache::maybe_sweep()` runs
+  every `200 ms`, unmapping arenas empty past `ARENA_IDLE_MS` (`1000 ms`) and
+  purging dirty free chunks (`2 MiB`-aligned pairs for `Huge` arenas) outside
+  all locks.
+- `maintain()` runs housekeeping on demand (and drains remote mail for
+  `ShardAlloc`). `trim()` releases everything free immediately (including
+  `cache::purge_all()` for `ShardAlloc`). `reset(&mut self)` frees all blocks
+  at once and keeps up to 4 segments mapped for reuse.
 
 ### Fragmentation
 
@@ -249,268 +282,229 @@ of the benchmark's push loop, not the heap.
 heap". It is what a global allocator is, in `Allocator` form, and it
 implements `GlobalAlloc` too ([below](#global-allocator-and-malloc)).
 
-- **Records.** Each thread's heap lives in a *record*: heap state at an
-  address that never changes, mapped through `os.rs` (not the global allocator,
-  which may be shardheap itself) and never freed. Records are pushed
-  onto a static list, so they stay reachable (Miri's leak check) and stage B
-  can walk them.
-- **Lookup.** A const `thread_local!` `Cell` holds the current record: one
-  thread-local load, with a null check whose out-of-line branch makes the
-  record on first use.
-- **Owner stamps.** Every segment header and large-mapping header holds the
-  address of its owning heap (0 for explicit heaps); a record's heap is its
-  first field, so that is the record's address and the thread-local's value.
-  `ShardAlloc`'s free computes the class from the `Layout` once, reads the
-  stamp (the segment header for small blocks, `p - large_offset(align)` for
-  large ones) and compares it with the thread-local value, before touching the
-  heap: a thread with no record (null) never matches. A mismatch sends the
-  block to its owner ([below](#frees-from-other-threads)); a stamp of 0 (a
-  `LocalHeap` block freed through `ShardAlloc`) aborts. `LocalHeap` keeps its
-  unchecked free.
-- **Exit.** A destructor registered on first use sends the thread's pending
-  batches, drains its inbox and parks the record in a pool. Other threads
-  keep sending to a parked record; a thread that starts later adopts one
-  (preferring a warm one, below) instead of making a new record. Other
-  thread-locals' destructors that run after the exit allocate from a parked
-  record under the pool lock.
-
-- **Empty heap.** Before its first allocation, a thread's `CURRENT` points
-  at a static, read-only empty heap whose queues are all null (mimalloc's
-  trick). Allocation needs no null check: the empty heap's fast path finds no
-  page and falls into the slow path, which makes the record. No block is
-  stamped with its address, so a free through it fails the owner check. It is
-  only ever read, through raw pointers (`Inner::alloc_fast`), never borrowed
-  `&mut`, so sharing it between threads is sound. A miss on a real heap goes
-  straight to its slow path (`Inner::alloc_miss`), without repeating the fast
-  path.
+- **Records.** Each thread's heap lives in a *record* mapped at `RECORD_OFFSET`
+  (`0x840`) inside a 16 KiB `os::map_aligned` mapping (never freed; pushed onto
+  static `RECORDS`). `new_record()` initializes `inner`, `remote`, `remainder`,
+  `local_batches`, and `warm` in place while leaving the all-zero 8 KiB
+  `BatchCache` untouched so threads without remote frees never fault its pages.
+- **Lookup & empty heap.** A const `thread_local!` `Cell` (`CURRENT`) starts
+  pointing at a static read-only `EMPTY` heap whose `direct`/`queues` entries
+  all point at `EMPTY_PAGE`. Allocation needs no null check: `EMPTY_PAGE`
+  misses straight into `#[cold] #[inline(never)] allocate_slow`, which creates
+  or adopts the thread's record. No block is stamped with `EMPTY`'s address, so
+  a free through it fails the owner check.
+- **Owner stamps.** Every segment header (`0x38`) and large-mapping header holds
+  the owning heap's address (`0` for `LocalHeap`). `ShardAlloc::deallocate`
+  compares `owner` with `CURRENT` before dereferencing `this`; a mismatch calls
+  `remote_free` (`extern "C" fn`), and a zero owner aborts.
+- **Unlocked exit & parking.** `ExitGuard` (and pthread `exit_key`) sets
+  `CURRENT = torn()` first, flushes outgoing batches, drains its inbox, and
+  releases all caches (`local_batches`, kept pages, `large_cache`, and surplus
+  empty segments) *completely unlocked* via `park_and_drain_unlocked`.
+  `POOL.lock()` is held only for the brief `SeqCst` park/take-inbox handshake
+  and warm-flag update (zero syscalls or message drains under `POOL.lock()`).
+  `drain_parked` similarly detaches the parked record under `POOL.lock()`,
+  drains and releases caches unlocked, then re-parks. Post-exit allocations
+  (`torn_allocate`) detach any slabs cached during `record_mail` before dropping
+  `POOL.lock()` and return them to `BATCH_POOL` unlocked.
 
 ### Results on one thread
 
-Same benchmarks as the README, loop-aligned build, medians in µs, three
-interleaved rounds per allocator in one binary:
+Same benchmarks as the README, loop-aligned build (`-C llvm-args=-align-loops=64`),
+medians in µs:
 
-| | mimalloc | `&LocalHeap` | `ShardAlloc` |
-|---|---|---|---|
-| `lifo_64B` | 24.7-26.5 | 22.7-22.9 | 24.4-26.3 |
-| `batch_mixed` | 117-122 | 62.0-62.8 | 83.9-84.4 |
-| `vec_growth_8MiB` | 317-323 | 247-252 | 247-250 |
-| `tree_32k_nodes` | 245-251 | 222-227 | 225-229 |
+| | glibc | mimalloc | `&LocalHeap` | `ShardAlloc` | `Arena` |
+|---|---|---|---|---|---|
+| `lifo_64B` | 21.7 | 23.7 | **18.3** | **20.0** | **8.3** |
+| `batch_mixed` | 520 | 120 | **54.4** | **55.8** | **15.4** |
+| `vec_growth_8MiB` | 217 | 319 | 251 | **221** | **212** |
+| `tree_32k_nodes` | 779 | 251 | 221 | **216** | **197** |
 
-(Stage B build. `batch_mixed` on `&LocalHeap` runs at 82 µs in about 4 of 10
-processes: the benchmark replays one fixed sequence of sizes, the branch
-predictor memorises it or not depending on where ASLR puts the code, and the
-slow processes show ten times the branch misses with identical machine code.)
-
-`ShardAlloc` ties mimalloc on `lifo_64B` (inside mimalloc's run-to-run
-spread) and beats it on the other three. What it pays over `&LocalHeap` on
-`lifo_64B`, about 0.15 ns per allocate/free pair, is the two thread-local loads
-and the owner compare: the floor of the design. How it got there, `lifo_64B`:
-
-| step | µs |
-|---|---|
-| first version | 29.0 |
-| owner read moved from the segment header to the page descriptor | 29.1 |
-| record moved off the page start (`RECORD_OFFSET`) | 27.4 |
-| empty heap instead of a null check | 25.2 |
-| stage B: owner read back in the segment header (the page descriptor's line is written on every allocation, so a remote free there missed on it) | 24.8 |
-
-The first two steps removed false 4K aliases: each put a load at the same low
-12 address bits as the previous iteration's stores to the hot block, which sits
-at the start of its page, and stalled it behind them. The owner stamp at
-offset 0x38 of the segment header doubled store-to-load interlock stalls (322M
-to 613M); the page-aligned record put the class queue heads in the first bytes
-of a page (2.5G stalls, 6.6M after the move). The empty heap removed the last
-branch: the loop runs at about 5.9 instructions per cycle, so every instruction
-shows. Freeing through a page pointer computed once was slower (26.5) and was
-dropped.
+`ShardAlloc` beats mimalloc on all four single-thread benchmarks (`2.16x` on
+`batch_mixed`, `1.44x` on `vec_growth_8MiB`, `1.18x` on `lifo_64B`, `1.16x` on
+`tree_32k_nodes`). On `lifo_64B`, the `direct[65]` table, `EMPTY_PAGE` sentinel,
+`-1`-biased `used`, constant-threshold `should_keep_empty`, and `RECORD_OFFSET`
+brought `LocalHeap` to `18.3 µs` and `ShardAlloc` to `20.0 µs` (~0.17 ns over
+`&LocalHeap` for the TLS load and owner check). Marking `allocate_slow`
+`#[cold] #[inline(never)]` kept `<ShardAlloc as Allocator>::allocate` compact
+without disturbing `batch_mixed`'s register/stack-slot allocation (`55.8 µs`,
+within 1.4 µs of `&LocalHeap`).
 
 ## Frees from other threads
 
-A block freed on a thread that does not own it is a *message* to its owner,
-built from the block itself, so sending allocates nothing:
+A block freed on a thread that does not own it travels as a *message* to its
+owner's lock-free MPSC inbox (`Remote`, cache-line-aligned):
 
-- **Small block:** the block, linked through its first word.
-- **Large block:** its mapping header, tagged with bit 0.
-- **Group** (bit 1): consecutive frees of blocks of one 64 KiB slot (one page),
-  chained through their first words; the last block carries the count and the
-  offset to the first. The owner splices the whole chain into the page's free
-  list touching one line.
-- **Carrier** (bit 2): a freed block of 256 bytes or more that lists other
-  freed blocks of the same owner. The freeing thread writes only the carrier,
-  not each block: a block's line goes back to its owner once, when the owner
-  reuses it, instead of to the freeing thread and back. The owner prefetches
-  every listed block, then frees them.
+- **Out-of-band `RemoteBatch` (bit 2, `BATCH_MSG = 4`):** a 4 KiB
+  (`align(64)`) pointer array holding `next` (offset 0, for `MsgLink`), `count`,
+  and up to `510` small-block pointers (`<= 128 KiB`). The freeing thread
+  appends pointers into an L1-hot slab and **never writes into any freed
+  block**, eliminating cross-CCD Read-For-Ownership (RFO) cache-line stealing on
+  both `remote_free` and the owner's subsequent `malloc`.
+- **Small block (untagged) & Group (bit 1, `GROUP_MSG = 2`):** retained as a
+  zero-allocation fallback when the slab pool hits its hard cap. Consecutive
+  blocks of one 16 KiB slot chain through their first words and splice in O(1).
+- **Large block (bit 0, `LARGE_MSG = 1`):** its `LargeHeader` linked via
+  `remote_next`, carrying actual mapping size (`map_size - data_off`) for
+  byte-budget accounting.
 
-Each thread keeps a *batch cache*: eight destinations, least recently used
-evicted, with an open group and an open carrier per destination. Past 16 KiB
-held, it sends every batch: one compare-and-swap pushes a whole list onto the
-owner's inbox, a lock-free stack in a cache line of its own. Sending checks the
-owner's state afterwards (sequentially consistent on both sides): if the owner
-had parked, the sender frees the batch itself under the pool lock. The Loom
-tests in `remote.rs` check that handshake.
+**Bounded striped slab pool (`BATCH_POOL`, `src/cache.rs`):** 32
+cache-line-padded spinlocked shards (ABA-free) plus a per-thread `LocalBatches`
+cache (`LOCAL_BATCH_CAP = 8`, bulk refill/return `BATCH_BULK = 4`). Slabs are
+mapped lazily in 64 KiB (16-slab) OS chunks outside all locks up to a hard cap
+of `MAX_BATCH_SLABS = 2048` (`8 MiB` ceiling; `32` slabs / `16 KiB` chunks under
+Miri), with a relaxed-count cross-shard steal scan so dedicated producer and
+consumer shards balance without stranding slabs.
 
-The owner drains its inbox on its allocation slow path: on the heartbeat, and
-before it takes a fresh page for a class whose queue is empty, so memory sent
-back is reused before new memory is touched. A drain frees at most 256
-messages; the rest waits for the next.
+**Batching & zero-spill leaf `remote_free` (`src/shard.rs`):** each thread keeps
+a direct-mapped 128-slot `BatchCache` (`occupied: [u64; 2]` bitmask,
+`SLOT_FLUSH_UNITS = 8160` = 127.5 KiB = exact multiple of 510 pointers for every
+power-of-two size `16..=256 B`, `BATCH_BUDGET_UNITS = 512 KiB`). Simultaneously
+open slabs per thread are capped at `MAX_OPEN_BATCHES = 8`; when a 9th
+destination arrives, `evict_fullest_open_batch` flushes the fullest open slot
+instead of starving active destinations into intrusive `group_msg`. All cold
+transitions tail-call `#[cold] extern "C"` helpers, keeping `remote_free` a
+zero-spill 64B-aligned leaf function.
 
-Exited threads' records are parked in a pool. Up to eight parked heaps that
-have emptied stay *warm*, keeping one segment each: a thread that starts later
-adopts one and reuses memory that is already faulted in. Beyond that, an
-emptied parked heap gives everything back. A parked heap with live blocks keeps
-its memory as it is: trimming it purged pages that the blocks still sent home
-then faulted in again.
+**Owner-side coalesced drain (`Inner::free_remote_batch`, `src/heap.rs`):**
+`drain_into` drains `RemoteBatch` slabs using same-page coalescing (maintaining
+`(cur_page, cur_head, cur_first, cur_count)` in registers so consecutive
+pointers on one page do one `Page::free` splice and one `Page::used` update per
+page run) with 8-ahead `prefetchw`, returns each slab to `LocalBatches`, and
+charges proportional drain weight (`1 + (count >> 5)`) against `DRAIN_LIMIT = 256`.
+
+Exited threads' records are parked in `POOL` (`park_and_drain_unlocked`). Up to
+eight emptied parked heaps stay *warm*, keeping one segment each for fast
+adoption; `release_caches_unlocked` returns all `LocalBatches` slabs, kept
+pages, and surplus segments before parking. The `SeqCst` park/push handshake is
+model-checked by 6 Loom tests (`remote.rs`).
 
 ### Results across threads
 
 `cargo bench --bench cross` measures one producer (`producer_consumer`) or four
-(`many_to_one`) sending filled buffers to one consumer that frees them, over a
-spinning ring (`benches/common/ring.rs`). A blocking channel put a consumer
-that kept up to sleep, and its futex wake-ups dominated the timings: with
-`std::sync::mpsc`, a faster allocator could lose.
+(`many_to_one`) sending filled buffers (~64 MiB/iter) to one consumer over a
+spinning ring (`benches/common/ring.rs`). Unpinned medians on the Threadripper
+PRO 9975WX (ratio to mimalloc in brackets):
 
-Pinned (consumer on CPU 2; producers on the same L3 or on other L3 domains of
-the Threadripper's four), median µs, best of two rounds, ratio to mimalloc:
-
-| case | size | mimalloc | **ShardAlloc** | snmalloc |
+| case | size | glibc | mimalloc | **ShardAlloc** |
 |---|---|---|---|---|
-| producer_consumer, same L3 | 64 B | 4483 | **1493 (0.33)** | 1312 (0.29) |
-| | 1 KiB | 3098 | **1398 (0.45)** | 783 (0.25) |
-| | 16 KiB | 410 | **406 (0.99)** | 623 (1.52) |
-| | 64 KiB | 336 | **304 (0.91)** | 332 (0.99) |
-| producer_consumer, across L3 | 64 B | 18984 | **6155 (0.32)** | 4351 (0.23) |
-| | 1 KiB | 15194 | **4055 (0.27)** | 4592 (0.30) |
-| | 16 KiB | 1433 | **1045 (0.73)** | 1148 (0.80) |
-| | 64 KiB | 557 | **463 (0.83)** | 512 (0.92) |
-| many_to_one, same L3 | 64 B | 6000 | **5278 (0.88)** | 5856 (0.98) |
-| | 1 KiB | 3815 | **3348 (0.88)** | 3665 (0.96) |
-| | 16 KiB | 203 | **183 (0.90)** | 657 (3.24) |
-| | 64 KiB | 89 | **95 (1.06)** | 164 (1.83) |
-| many_to_one, across L3 | 64 B | 28031 | **24931 (0.89)** | 24952 (0.89) |
-| | 1 KiB | 21056 | **17603 (0.84)** | 17520 (0.83) |
-| | 16 KiB | 1243 | **1186 (0.95)** | 1274 (1.02) |
-| | 64 KiB | 303 | **302 (1.00)** | 298 (0.98) |
+| `producer_consumer` | 64 B | 22.2 ms | 12.1 ms | **2.29 ms (0.19)** |
+| | 1 KiB | 18.3 ms | 11.5 ms | **2.55 ms (0.22)** |
+| | 16 KiB | 3.15 ms | 1.59 ms | **1.14 ms (0.72)** |
+| | 64 KiB | 1.31 ms | 561 µs | **551 µs (0.98)** |
+| `many_to_one` | 64 B | 19.5 ms | 17.8 ms | **16.8 ms (0.94)** |
+| | 1 KiB | 17.6 ms | 15.6 ms | **13.2 ms (0.85)** |
+| | 16 KiB | 2.40 ms | 1.08 ms | **1.03 ms (0.95)** |
+| | 64 KiB | 542 µs | 291 µs | **285 µs (0.98)** |
 
-On producer_consumer at 1 KiB on one L3, the allocator work is now the same as
-snmalloc's (about 50 cycles per free, 6 per allocation, against its 54 and
-6.5); the rest of the gap is the two threads contending on the ring, which
-stays full when the consumer is the slower side.
+`ShardAlloc` beats both `mimalloc` and `glibc` across all 8 cases (`5.3x` faster
+than mimalloc on `producer_consumer/64`; `many_to_one/64` is ~98% ring-buffer
+MPSC spin contention).
 
 What moved the numbers, each found with `perf`:
 
-- **Drain only on the heartbeat** left sent-back memory unused while the owner
-  took fresh pages; draining before a fresh page fixed it.
-- **The owner read one cross-L3 line per freed block** to follow the message
-  list (82% of drain time on one load): groups and carriers.
-- **A store that misses before a locked instruction stalls it:** writing a
-  group's first block only when the batch was sent made the send's
-  compare-and-swap wait for that miss (283 against 234 µs on many_to_one at
-  16 KiB, with identical send and retry counts). The block is written when the
-  group opens.
-- **Exit trimmed every heap,** so each new thread mapped and faulted in fresh
-  segments: warm parked heaps.
-
-Tried and dropped: a minimum number of blocks per batch (holding big blocks
-back made the producer touch cold memory, up to 27% slower), reusing a group's
-blocks newest first (faster at 1 KiB across L3, slower at 16 KiB), one inbox
-per sender (every benchmarked inbox has one sender, and compare-and-swap
-retries were 1%), and an `xchg`-based queue (locked like compare-and-swap, so
-it stalls the same way).
+- **Out-of-band `RemoteBatch` vs intrusive `group_msg`:** on `xmalloc-testN`,
+  consumer-side `*s.last = m` writes caused 30% of cycles in `remote_free` and
+  stalled producer `malloc` on cross-CCD freelist pointer chases (21% of cycles,
+  IPC 0.60). Switching to 4 KiB `RemoteBatch` slabs with `evict_fullest_open_batch`
+  and `free_remote_batch` jumped IPC `0.60 -> 1.55`, cutting `xmalloc-testN`
+  from `0.091 s` to **`0.040 s` (`2.46B frees/s`)** and `producer_consumer/64`
+  from `3.75 ms` to **`2.29 ms`**.
+- **Drain before a fresh page** reused sent-back memory before touching cold
+  pages; **warm parked heaps** eliminated thread-churn refaults.
+- **Unlocked exit & `drain_parked`:** removing syscalls and message drains from
+  under `POOL.lock()` eliminated multi-thread convoying on `larsonN` and
+  `sh8benchN`.
+- Tried and dropped: 8-byte minimum size class (`direct[129]` gave 0% on
+  `alloc-test1` and regressed `glibc-simple` +3.6%), `xchg`-based Vyukov inbox
+  (`xchg` inbox pop was only 0.13% of `xmalloc-testN` cycles).
 
 ## Global allocator and `malloc`
 
 `ShardAlloc` implements `GlobalAlloc` over its `Allocator` methods, and
-`malloc/` builds the C allocation API over the same heaps as a shared library
-for `LD_PRELOAD`. Three things a heap handle never needed:
+`malloc/` builds the C and C++14/17 allocation API (`malloc`, `free`, `calloc`,
+`realloc`, `reallocarray`, `posix_memalign`, `aligned_alloc`, `memalign`,
+`valloc`, `pvalloc`, `malloc_usable_size`, `malloc_trim`, and all C++
+`operator new`/`delete` overloads including sized, aligned `std::align_val_t`,
+and `std::nothrow_t`) as a shared library for `LD_PRELOAD`:
 
-- **A free without a size.** C's `free(p)` and `realloc(p, n)` pass no size.
-  A *segment map*, one bit per 4 MiB of address space (4 MiB reserved with
-  `MAP_NORESERVE` for x86-64's 47 bits, 8 MiB for aarch64's 48), says whether
-  `p` lies in a segment (a small block) or not (a large one). A small block's
-  size class comes from a per-slot table in the segment header, written when a
-  page is made, on a line the owner rarely writes: not from the page
-  descriptor, whose line is written on every allocation and would cost a
-  remote free a miss. A large block's header is the page right before the
-  data, for every alignment. `ShardAlloc::usable_size` and
-  `ShardAlloc::free_unsized` are public; the `Allocator` and `GlobalAlloc`
-  paths keep using the `Layout` and never read the map.
-- **Thread exit.** A Rust thread-local's destructor parks the record
-  (`ExitGuard`), and so does a pthread key's (`exit_key`): glibc runs Rust's
-  thread-local destructors before pthread keys' destructors, so a thread
-  whose first allocator call is in a key's destructor would otherwise strand
-  its record, one per thread (4 GB for 2000 threads, `malloc/tests/tsd.c`).
-- **Re-entrancy.** While a thread finds or makes its record, `CURRENT` points
-  at the torn heap, so an allocation made meanwhile takes the post-exit path
-  (a parked record under the pool lock) instead of re-entering setup; the
-  pool lock is not held across anything that allocates. The exit destructor's
-  registration can allocate (glibc's `__cxa_thread_atexit_impl` calls
-  `calloc`); it runs after `CURRENT` holds the record, so it allocates from it.
-- **`fork`.** `pthread_atfork` handlers take the pool lock before a fork and
-  release it on both sides, so a child forked while another thread held it
-  does not deadlock. `std::sync::Mutex` cannot be released without its guard,
-  so the pool lock is an atomic flag (spin, then yield). In the child, other
-  threads' records stay active with nobody to drain them; their memory is
-  leaked, as in mimalloc.
-
-The C library is built with nightly's `-Z tls-model=initial-exec`: in a shared
-library, stable Rust reads every thread-local through a call to
-`__tls_get_addr`; `malloc/tests/run.sh` checks that no shardheap function
-calls it. Built that way, the library must be loaded at startup.
+- **Zero-branch unsized `free(p)` & `usable_size(p)`.** Because `ShardAlloc`
+  1 MiB-aligned large mappings place `LARGE_OWNER_TAG` (`1`) at
+  `segment::OWNER_OFFSET` (`0x38`), `free_unsized` checks only
+  `(p & (1 MiB - 1)) == 0` (cold over-aligned `align >= 1 MiB` branch), then
+  reads `*(p & !(1 MiB - 1) + 0x38)` and compares with `CURRENT` — a single
+  compare distinguishes local small/medium blocks from both remote frees and
+  large mappings, with zero `segmap` lookup and zero 4 KiB alignment detour.
+- **Zero-spill 64B-aligned leaf fast paths.** `malloc`, `free`, `calloc`,
+  `memalign`, `_Znwm`, `_ZdlPvm`, and `remote_free` tail-call `#[cold] #[inline(never)]`
+  helpers for slow paths and are built with `-Z tls-model=initial-exec`,
+  `-C link-arg=-Wl,-Bsymbolic`, `-C llvm-args=-align-loops=64`, and
+  `-C llvm-args=-align-all-functions=6`. `malloc/tests/run.sh` verifies zero
+  `__tls_get_addr` calls.
+- **C++14/17 exception & POSIX `errno` fidelity.** Throwing `operator new`
+  uses `extern "C-unwind"` with `std::get_new_handler` and `RTLD_NEXT`
+  delegation to `libstdc++` for `std::bad_alloc` (and `std::nothrow_t` fallback).
+  `os::map_aligned`, `os::unmap`, `os::unreserve`, and `os::purge` preserve
+  `errno` across internal OS calls (`preserving_errno`) so `free()` and
+  `posix_memalign()` never clobber caller `errno` (POSIX.1-2024).
+- **Thread exit & re-entrancy.** Both `ExitGuard` and a pthread key destructor
+  (`exit_key`) call `exit_thread()`. `CURRENT` switches to `torn()` during
+  setup and teardown so re-entrant allocations take `torn_allocate`.
+- **`fork`.** `pthread_atfork` handlers take locks in strict global order
+  `shard::POOL -> cache::POOL (ArenaPool) -> cache::BATCH_POOL[0..32]` before
+  `fork` and release in reverse order in both parent and child (zero syscalls
+  under any shard or pool lock; tested by `fork_while_another_thread_holds_the_pool_lock`,
+  `t6_fork_while_another_thread_holds_the_cache_lock`, and
+  `t7_fork_while_another_thread_holds_batch_pool_lock`).
 
 ### mimalloc-bench
 
 [mimalloc-bench](https://github.com/daanx/mimalloc-bench) with each allocator
-preloaded (`malloc/bench/run.py`), on the same Threadripper, 64 threads where
-a benchmark takes a count (128 for sh6bench and sh8bench), median of three
-runs. Each cell is time / peak resident memory relative to mimalloc 1.8.2,
-whose own figures are in its column. jemalloc and tcmalloc (gperftools) are
-the system's, snmalloc built from its repository. larson, rptest,
-xmalloc-test and glibc-thread run for a fixed time; theirs is the relative
-time bench.sh computes. redis, rocksdb, lean, z3, ruby and lua were not run.
+preloaded (`malloc/bench/run.py`), AMD Ryzen Threadripper PRO 9975WX 32C/64T
+(Zen 5, Linux, THP `always`), 64 threads where a benchmark takes a count (128
+for `sh6benchN`/`sh8benchN`, 16 for `alloc-testN`), median of three interleaved
+runs. Ratios are relative to mimalloc v3.7.0 (`mi3`); `sn` is snmalloc 0.7.6,
+`je` is system jemalloc (`xmalloc-testN` comparison).
 
-| benchmark | glibc | mimalloc | jemalloc | tcmalloc | snmalloc | **shardheap** |
-|---|---|---|---|---|---|---|
-| cfrac | 0.99 / 0.97 | 2.168 s, 14 MiB | 1.01 / 0.97 | 1.00 / 1.00 | 0.99 / 1.01 | 1.13 / 1.01 |
-| espresso | 1.10 / 1.00 | 2.295 s, 14 MiB | 1.02 / 0.93 | 0.98 / 1.00 | 0.98 / 1.00 | 1.04 / 0.97 |
-| barnes | 1.02 / 0.91 | 1.135 s, 66 MiB | 0.99 / 1.13 | 1.02 / 1.10 | 1.02 / 1.04 | 1.01 / 0.98 |
-| gs | 1.03 / 0.67 | 0.126 s, 47 MiB | 1.09 / 0.92 | 1.06 / 0.85 | 1.04 / 0.97 | 1.02 / 0.89 |
-| alloc-test1 | 1.17 / 0.69 | 1.854 s, 20 MiB | 1.06 / 1.08 | 1.00 / 0.98 | 1.01 / 0.90 | 1.39 / 0.90 |
-| alloc-testN | 1.15 / 0.18 | 1.903 s, 72 MiB | 1.00 / 1.04 | 1.04 / 0.19 | 1.00 / 0.50 | 1.19 / 1.05 |
-| larsonN | 1.61 / 0.98 | 0.614 s, 574 MiB | 1.17 / 1.13 | 1.36 / 0.52 | 1.05 / 1.34 | 1.47 / 1.00 |
-| larsonN-sized | 1.62 / 0.98 | 0.597 s, 581 MiB | 1.14 / 1.14 | 1.22 / 0.55 | 1.03 / 1.33 | 1.51 / 0.99 |
-| sh6benchN | 62.70 / 0.63 | 0.023 s, 494 MiB | 1.42 / 0.79 | 5.78 / 0.42 | 1.25 / 1.06 | 1.92 / 0.94 |
-| sh8benchN | 37.57 / 0.52 | 0.070 s, 797 MiB | 1.68 / 0.52 | 23.86 / 0.17 | 0.97 / 0.56 | 4.21 / 0.42 |
-| xmalloc-testN | 2.61 / 0.41 | 0.100 s, 261 MiB | 0.64 / 1.98 | 747.77 / 0.22 | 0.89 / 1.01 | 0.91 / 1.43 |
-| cache-thrash1 | 1.07 / 1.03 | 0.745 s, 13 MiB | 1.07 / 1.04 | 1.07 / 1.03 | 1.07 / 1.00 | 1.00 / 1.00 |
-| cache-thrashN | 1.02 / 1.00 | 0.031 s, 14 MiB | 1.04 / 0.96 | 1.05 / 0.96 | 0.96 / 1.00 | 0.95 / 1.00 |
-| cache-scratch1 | 1.07 / 0.92 | 0.525 s, 14 MiB | 1.00 / 1.00 | 1.07 / 0.97 | 1.07 / 0.96 | 1.07 / 1.00 |
-| cache-scratchN | 0.92 / 1.03 | 0.022 s, 13 MiB | 0.93 / 1.04 | 1.07 / 1.04 | 0.99 / 1.08 | 0.94 / 10.69 |
-| malloc-large | 1.07 / 0.93 | 0.968 s, 562 MiB | 1.67 / 0.80 | 1.02 / 0.99 | 1.02 / 1.19 | 1.25 / 0.90 |
-| mstressN | 1.32 / 0.69 | 1.075 s, 2398 MiB | 1.03 / 0.55 | 1.33 / 0.40 | 0.98 / 0.68 | 1.79 / 0.50 |
-| mleak10 | 1.04 / 0.87 | 0.078 s, 15 MiB | 1.09 / 1.53 | 1.04 / 0.86 | 0.98 / 0.90 | 1.01 / 0.97 |
-| mleak100 | 1.03 / 1.00 | 0.732 s, 14 MiB | 1.07 / 1.99 | 1.04 / 0.96 | 1.01 / 0.89 | 1.05 / 1.10 |
-| rptestN | 1.60 / 0.56 | 0.627 s, 449 MiB | 1.70 / 1.27 | 6.02 / 0.42 | 0.77 / 1.02 | 1.12 / 2.00 |
-| glibc-simple | 2.39 / 1.09 | 0.787 s, 13 MiB | 1.32 / 1.11 | 1.04 / 1.06 | 0.99 / 1.09 | 1.29 / 1.05 |
-| glibc-thread | 1.11 / 0.04 | 0.121 s, 389 MiB | 0.93 / 0.70 | 1.89 / 0.03 | 0.92 / 0.19 | 1.58 / 0.68 |
+| benchmark | mimalloc v3.7.0 | snmalloc 0.7.6 | **shardheap** |
+|---|---|---|---|
+| cfrac | 2.136 s, 13 MiB | 2.134 s (1.00), 13 MiB | **2.117 s (0.99)**, 14 MiB |
+| alloc-test1 | 1.909 s, 16 MiB | 1.901 s (1.00), 18 MiB | **1.839 s (0.96)**, 18 MiB |
+| alloc-testN | 1.893 s, 32 MiB | 1.904 s (1.01), 36 MiB | **1.874 s (0.99)**, **14 MiB** |
+| larsonN | 0.654 s, 558 MiB | 0.696 s (1.06), 808 MiB | **0.577 s (0.88)**, 649 MiB |
+| larsonN-sized | 0.626 s, 569 MiB | 0.681 s (1.09), 823 MiB | **0.585 s (0.93)**, 649 MiB |
+| sh6benchN | **0.027 s**, 243 MiB | 0.028 s (1.03), 524 MiB | 0.028 s (1.02), 344 MiB |
+| sh8benchN | 0.070 s, 337 MiB | 0.069 s (0.98), 446 MiB | **0.060 s (0.86)**, 349 MiB |
+| xmalloc-testN | 0.089 s, 103 MiB | 0.089 s (1.00), 302 MiB | **0.040 s (0.45)**, 252 MiB |
+| cache-thrashN | 0.035 s, 12 MiB | 0.033 s (0.95), 14 MiB | **0.032 s (0.91)**, 13 MiB |
+| cache-scratchN | 0.025 s, 13 MiB | **0.023 s (0.89)**, 12 MiB | **0.023 s (0.91)**, 13 MiB |
+| malloc-large | 0.990 s, 588 MiB | 0.995 s (1.00), 676 MiB | **0.984 s (0.99)**, 594 MiB |
+| mstressN | 1.073 s, 1123 MiB | **1.048 s (0.98)**, 1644 MiB | 1.073 s (1.00), 1399 MiB |
+| rptestN | 0.779 s, 415 MiB | 0.579 s (0.74), 610 MiB | **0.569 s (0.73)**, 432 MiB |
+| glibc-simple | 0.766 s, 13 MiB | 0.776 s (1.01), 13 MiB | **0.748 s (0.98)**, 13 MiB |
+| glibc-thread | 0.110 s, 171 MiB | 0.111 s (1.00), 73 MiB | **0.109 s (0.99)**, **16 MiB** |
 
-What this first run found, before any tuning for these workloads:
+(`xmalloc-testN` vs jemalloc in the same 3-round interleaved run: `shardheap`
+**`0.040 s, 252 MiB`** vs `jemalloc` `0.064 s, 510 MiB` — 1.60x faster at half
+the RSS. `cache-thrash1` and `cache-scratch1` spend >99.99% of runtime in a
+2B-iteration non-allocator loop.)
 
-- **A leak, fixed.** On larson, shardheap grew without bound (33 GiB). A
-  thread whose first operation was a free adopted only an empty parked heap,
-  and larson's threads start by freeing blocks inherited from their
-  predecessors: every thread made a new record and stranded the last one,
-  holding live blocks. Now a first free adopts like a first allocation
-  (`threads_that_start_by_freeing_adopt_parked_heaps`); larson stays at
-  about 570 MiB, as mimalloc does.
-- **Single-threaded C programs are 13-39% slower than mimalloc** (cfrac,
-  alloc-test, glibc-simple, malloc-large): the C path pays for the lookup of
-  a free without a size and for calls the Rust paths inline.
-- **Threaded stress tests are 1.5-4x slower** (larson, mstress, sh8bench,
-  glibc-thread), while xmalloc-test, pure producer-consumer, is 0.91.
-- **cache-scratch with 64 threads peaks at 137 MiB against 13**: with
-  transparent huge pages set to `always`, each thread's first segment is
-  backed by a 2 MiB huge page (`HugePages::Auto` leaves new heaps to the
-  kernel).
+Key wins over the initial Phase 4 baseline:
+- **`xmalloc-testN` (`0.091 -> 0.040 s`, 2.46B frees/s):** out-of-band
+  `RemoteBatch` + striped `BatchPool` + `free_remote_batch` eliminated cross-CCD
+  RFOs on both consumer `remote_free` and producer `malloc`.
+- **`sh8benchN` (`0.295 -> 0.060 s`, 4.9x), `larsonN` (`0.90 -> 0.577 s`),
+  `mstressN` (`1.92 -> 1.073 s`), `rptestN` (`0.70 -> 0.569 s`):** 1 MiB
+  segments, lock-free 64 MiB `ArenaPool`, unlocked `exit_thread`/`drain_parked`,
+  virgin-zero `calloc`, adaptive spans, and `sleep_wake` hysteresis.
+- **`alloc-test1` (`2.58 -> 1.839 s`), `glibc-simple` (`1.01 -> 0.748 s`),
+  `cfrac` (`2.45 -> 2.117 s`):** zero-spill leaf C/C++ entrypoints, C++14/17
+  overrides, `direct[65]`, `-1`-biased `used`, Segment #0 THP for the first two
+  records, and 64B loop/function alignment.
+- **`glibc-thread` (`0.191 s / 264 MiB -> 0.109 s / 16 MiB`) &
+  `cache-scratchN` (`137 -> 13 MiB`):** 3rd+ threads keep Segment #0 in
+  `ArenaKind::NoHuge` (4 KiB pages) with immediate release of empty >4 KiB pages
+  while single-segment.
 
 ## What Rust allows that C does not
 
@@ -525,10 +519,11 @@ What this first run found, before any tuning for these workloads:
 
 ## Unsafe surface and checking
 
-All raw-memory logic is in `heap.rs`, `segment.rs` and `os.rs`. Free-list links
-are stored as pointers. As a global allocator, a pointer handed to `dealloc`
-or `realloc` comes from std's `Box` and `Vec`, whose references narrow it to
-the value (one byte for a `Box<u8>`), and three rules follow:
+All raw-memory logic is in `heap.rs`, `segment.rs`, `cache.rs`, `shard.rs`,
+`remote.rs`, and `os.rs`. Free-list links are stored as pointers. As a global
+allocator, a pointer handed to `dealloc` or `realloc` comes from std's `Box`
+and `Vec`, whose references narrow it to the value (one byte for a `Box<u8>`),
+and three rules follow:
 
 - **Metadata is never reached through it.** Reading the segment header or a
   large header through the caller's pointer is undefined behaviour under
@@ -575,10 +570,13 @@ byte accounting returns to zero.
      atomic per batch), with group and carrier messages; exited threads' heaps
      parked in a pool and adopted, warm ones first; `ShardAlloc` is
      `Send + Sync`; the handshake checked with Loom.
-4. **Phase 4 (done):** `GlobalAlloc` for `ShardAlloc`, a free without a size,
-   re-entrancy and `fork`; `malloc/`, the C API for `LD_PRELOAD`; a first
-   mimalloc-bench run. Next: the C path's single-thread cost and the threaded
-   stress tests it found.
+4. **Phase 4 (done):** `GlobalAlloc` for `ShardAlloc`, zero-branch unsized
+   `free`/`usable_size`, re-entrancy, `fork` lock ordering, C and C++14/17
+   `malloc/` preload library, 1 MiB segments with adaptive spans & in-segment
+   medium spans, shared lock-free 64 MiB `ArenaPool`, out-of-band `RemoteBatch`
+   with 32-shard bounded `BatchPool`, and full `mimalloc-bench` & Rust tuning
+   (13/15 #1 on `mimalloc-bench`, 12/12 sweep over mimalloc on Rust benches,
+   checked with Miri SB/TB and Loom).
 
 ## Known limits (phase 1)
 

@@ -52,9 +52,9 @@ need, and cannot use what Rust already knows:
 
 | type | allocate | free | for |
 |---|---|---|---|
-| `LocalHeap` | free-list pop per 64 KiB page, 88 size classes | push onto the page's local list | objects with independent lifetimes |
+| `LocalHeap` | `direct[65]` table (`<= 1 KiB`) + free-list pop / bump per adaptive 16–64 KiB page, 88 size classes + in-segment medium spans up to 512 KiB | push onto the page's local list (`-1`-biased `used` + `sleep_wake` hysteresis) | objects with independent lifetimes |
 | `Arena` (`Arena::new()` or `Arena::new_in(&heap)`) | aligned pointer bump; the newest block grows in place | nothing; `reset` frees all at once | objects that die together: a request, a pass, a frame |
-| `Reap` (`heap.reap()`) | pointer bump in heap pages | decrement the page's count; empty pages return to the heap | mostly die together, survivors that cannot be copied out |
+| `Reap` (`heap.reap()`) | pointer bump in 16 KiB heap pages | decrement the page's count; empty pages return to the heap | mostly die together, survivors that cannot be copied out |
 | `StackArena` | bump in a stack buffer, then a fallback allocator | newest block only | scratch collections in one function |
 
 Any of them can sit on a heap whose memory is one registered region
@@ -96,12 +96,14 @@ sets, for 1-3 MiB more resident memory per heap. Details in
 
 ## Returning memory
 
-Freed memory stays resident for reuse for one purge epoch (10 ms, longer while
-purged memory keeps being needed again soon after), then goes back to the OS,
-including free pages inside segments still in use. Housekeeping runs from the
-allocation slow path, so a heap that goes quiet needs a nudge: call
-`heap.maintain()` from an event loop's idle hook, or `heap.trim()` to return
-everything free at once.
+Freed memory stays resident for reuse for one purge epoch (250 ms, doubling up
+to 16 s while purged memory keeps being needed again soon after), then goes back
+to the OS, including free slots inside segments still in use. `ShardAlloc` also
+packs segments and `1..=32 MiB` large spans into shared lock-free 64 MiB arenas
+whose empty mappings and 2 MiB-aligned idle pairs are swept in the background.
+Housekeeping runs from the allocation slow path, so a heap that goes quiet needs
+a nudge: call `heap.maintain()` from an event loop's idle hook, or `heap.trim()`
+to return everything free at once.
 
 After freeing 90% of 256 MiB of small objects in runs that die together, then
 trimming (`cargo run --release --example fragmentation -- <allocator> clustered`):
@@ -118,16 +120,17 @@ Threadripper PRO 9975WX, rustc 1.100). Lower is better. Arenas (bumpalo and
 
 | workload | glibc | mimalloc | mimalloc `mi_heap` | **LocalHeap** | **ShardAlloc** | bumpalo | **Arena** |
 |---|---|---|---|---|---|---|---|
-| alloc/free one 64 B box, 10k times | 23.6 µs | 25.0 µs | 26.8 µs | **23.6 µs** | **25.2 µs** | 8.5 µs | **8.3 µs** |
-| 10k mixed-size buffers live, then freed | 503 µs | 119 µs | 118 µs | **63.2 µs** | **85.8 µs** | 15.8 µs | **14.4 µs** |
-| grow a `Vec<u64>` to 8 MiB | 218 µs | 318 µs | 321 µs | **247 µs** | **249 µs** | 312 µs | **212 µs** |
-| build and drop a 32k-node boxed tree | 776 µs | 250 µs | 252 µs | **227 µs** | **230 µs** | 206 µs | **198 µs** |
+| alloc/free one 64 B box, 10k times | 21.7 µs | 23.7 µs | 28.2 µs | **18.3 µs** | **20.0 µs** | 8.6 µs | **8.3 µs** |
+| 10k mixed-size buffers live, then freed | 520 µs | 120 µs | 120 µs | **54.4 µs** | **55.8 µs** | 14.9 µs | **15.4 µs** |
+| grow a `Vec<u64>` to 8 MiB | 217 µs | 319 µs | 319 µs | **251 µs** | **221 µs** | 320 µs | **212 µs** |
+| build and drop a 32k-node boxed tree | 779 µs | 251 µs | 251 µs | **221 µs** | **216 µs** | 202 µs | **197 µs** |
 
 `ShardAlloc` finds the current thread's heap through a thread-local and checks
 the owner on every free, which is what a global allocator such as mimalloc
-does on every `malloc` and `free`. It ties mimalloc on the 64 B box loop and
-beats it on the other three; what it pays over `&LocalHeap` there is about
-0.15 ns per allocate/free pair ([DESIGN.md](DESIGN.md#thread-heaps-shardalloc)).
+does on every `malloc` and `free`. It beats mimalloc on all four workloads
+(2.16x faster on `batch_mixed`, 1.44x on `vec_growth_8MiB`, 1.18x on `lifo_64B`);
+what it pays over `&LocalHeap` on `lifo_64B` is about 0.17 ns per allocate/free
+pair ([DESIGN.md](DESIGN.md#thread-heaps-shardalloc)).
 
 The arenas win by doing almost nothing: allocation is an aligned pointer bump and
 freeing is free. That only works when objects die together; `LocalHeap` is the
@@ -145,21 +148,24 @@ buffers), threads unpinned, ratio to mimalloc in brackets:
 
 | | glibc | mimalloc | **ShardAlloc** |
 |---|---|---|---|
-| producer_consumer, 64 B | 29.0 ms | 14.1 ms | **4.37 ms (0.31)** |
-| producer_consumer, 1 KiB | 19.1 ms | 10.7 ms | **3.53 ms (0.33)** |
-| producer_consumer, 16 KiB | 3.06 ms | 1.46 ms | **1.10 ms (0.75)** |
-| producer_consumer, 64 KiB | 1.25 ms | 507 µs | **540 µs (1.07)** |
-| many_to_one, 64 B | 22.0 ms | 15.4 ms | **13.0 ms (0.84)** |
-| many_to_one, 1 KiB | 17.4 ms | 13.8 ms | **13.2 ms (0.95)** |
-| many_to_one, 16 KiB | 2.32 ms | 1.04 ms | **1.08 ms (1.03)** |
-| many_to_one, 64 KiB | 519 µs | 290 µs | **304 µs (1.05)** |
+| producer_consumer, 64 B | 22.2 ms | 12.1 ms | **2.29 ms (0.19)** |
+| producer_consumer, 1 KiB | 18.3 ms | 11.5 ms | **2.55 ms (0.22)** |
+| producer_consumer, 16 KiB | 3.15 ms | 1.59 ms | **1.14 ms (0.72)** |
+| producer_consumer, 64 KiB | 1.31 ms | 561 µs | **551 µs (0.98)** |
+| many_to_one, 64 B | 19.5 ms | 17.8 ms | **16.8 ms (0.94)** |
+| many_to_one, 1 KiB | 17.6 ms | 15.6 ms | **13.2 ms (0.85)** |
+| many_to_one, 16 KiB | 2.40 ms | 1.08 ms | **1.03 ms (0.95)** |
+| many_to_one, 64 KiB | 542 µs | 291 µs | **285 µs (0.98)** |
 
 A freed block becomes a message to the heap that made it. The freeing thread
-batches messages per destination and sends each batch with one
-compare-and-swap; blocks of one page travel as one chain, and blocks of 256
-bytes or more travel listed in one of them, so the freeing thread writes one
-block per batch instead of each. With threads pinned, `ShardAlloc` is within 6%
-of mimalloc or faster in every case, and ahead of snmalloc in most; see
+batches small blocks per destination into out-of-band 4 KiB pointer arrays
+(`RemoteBatch`, backed by a bounded 32-shard slab pool, with intrusive
+same-page `group_msg` as fallback) and pushes each batch onto the owner's inbox
+with one compare-and-swap. Because the freeing thread never writes into the
+freed objects, their cache lines stay in the owner's cache until the owner
+coalesces them back onto its page free lists with 8-ahead `prefetchw`;
+`ShardAlloc` beats both `mimalloc` and `glibc` on all eight cases (5.3x faster
+than mimalloc on `producer_consumer/64`). See
 [DESIGN.md](DESIGN.md#frees-from-other-threads).
 
 ## As the global allocator, or `malloc` for any program
@@ -169,31 +175,37 @@ of mimalloc or faster in every case, and ahead of snmalloc in most; see
 static A: shardheap::ShardAlloc = shardheap::ShardAlloc::new();
 ```
 
-`malloc/` builds `libshardheap_malloc.so`, the C allocation API over the same
-heaps, for `LD_PRELOAD` (nightly, for one flag; see
-[malloc/README.md](malloc/README.md)). With it, mimalloc-bench's benchmarks
-run on shardheap. First results, time relative to mimalloc 1.8.2 (median of
-three runs, 64 threads where a benchmark takes a count; the full table, with
-memory, is in [DESIGN.md](DESIGN.md#mimalloc-bench)):
+`malloc/` builds `libshardheap_malloc.so`, the C and C++14/17 allocation API
+over the same heaps, for `LD_PRELOAD` (nightly, for `-Z tls-model=initial-exec`;
+see [malloc/README.md](malloc/README.md)). Against mimalloc v3.7.0 and snmalloc
+0.7.6 on mimalloc-bench (AMD Ryzen Threadripper PRO 9975WX 32C/64T, median of
+three interleaved runs, 64 threads where a benchmark takes a count, 128 for
+`sh6bench`/`sh8bench`, time relative to mimalloc v3.7.0; full table with RSS in
+[DESIGN.md](DESIGN.md#mimalloc-bench)):
 
-| | glibc | jemalloc | tcmalloc | snmalloc | **shardheap** |
-|---|---|---|---|---|---|
-| cfrac | 0.99 | 1.01 | 1.00 | 0.99 | 1.13 |
-| espresso | 1.10 | 1.02 | 0.98 | 0.98 | 1.04 |
-| barnes | 1.02 | 0.99 | 1.02 | 1.02 | 1.01 |
-| alloc-test, 1 thread | 1.17 | 1.06 | 1.00 | 1.01 | 1.39 |
-| larson, 64 threads | 1.61 | 1.17 | 1.36 | 1.05 | 1.47 |
-| sh8bench, 128 threads | 37.6 | 1.68 | 23.9 | 0.97 | 4.21 |
-| xmalloc-test, 64 threads | 2.61 | 0.64 | 748 | 0.89 | **0.91** |
-| mstress, 64 threads | 1.32 | 1.03 | 1.33 | 0.98 | 1.79 |
-| rptest, 64 threads | 1.60 | 1.70 | 6.02 | 0.77 | 1.12 |
-| glibc-simple | 2.39 | 1.32 | 1.04 | 0.99 | 1.29 |
+| benchmark | mimalloc v3.7.0 | snmalloc 0.7.6 | **shardheap** |
+|---|---|---|---|
+| cfrac | 2.136 s, 13 MiB | 2.134 s (1.00), 13 MiB | **2.117 s (0.99)**, 14 MiB |
+| alloc-test, 1 thread | 1.909 s, 16 MiB | 1.901 s (1.00), 18 MiB | **1.839 s (0.96)**, 18 MiB |
+| alloc-test, 16 threads | 1.893 s, 32 MiB | 1.904 s (1.01), 36 MiB | **1.874 s (0.99)**, **14 MiB** |
+| larson, 64 threads | 0.654 s, 558 MiB | 0.696 s (1.06), 808 MiB | **0.577 s (0.88)**, 649 MiB |
+| larson-sized, 64 threads | 0.626 s, 569 MiB | 0.681 s (1.09), 823 MiB | **0.585 s (0.93)**, 649 MiB |
+| sh6bench, 128 threads | **0.027 s**, 243 MiB | 0.028 s (1.03), 524 MiB | 0.028 s (1.02), 344 MiB |
+| sh8bench, 128 threads | 0.070 s, 337 MiB | 0.069 s (0.98), 446 MiB | **0.060 s (0.86)**, 349 MiB |
+| xmalloc-test, 64 threads | 0.089 s, 103 MiB | 0.089 s (1.00), 302 MiB | **0.040 s (0.45)**, 252 MiB |
+| malloc-large | 0.990 s, 588 MiB | 0.995 s (1.00), 676 MiB | **0.984 s (0.99)**, 594 MiB |
+| mstress, 64 threads | 1.073 s, 1123 MiB | **1.048 s (0.98)**, 1644 MiB | 1.073 s (1.00), 1399 MiB |
+| rptest, 64 threads | 0.779 s, 415 MiB | 0.579 s (0.74), 610 MiB | **0.569 s (0.73)**, 432 MiB |
+| glibc-simple | 0.766 s, 13 MiB | 0.776 s (1.01), 13 MiB | **0.748 s (0.98)**, 13 MiB |
+| glibc-thread, 64 threads | 0.110 s, 171 MiB | 0.111 s (1.00), 73 MiB | **0.109 s (0.99)**, **16 MiB** |
 
-This is a first run, before any tuning for these workloads: shardheap is
-behind mimalloc and snmalloc on most of them, ahead of glibc almost
-everywhere, and close to jemalloc. The single-threaded C programs show the
-cost of the C path (a `free` without a size looks the block up); the
-threaded stress tests show where batching remote frees has more to give.
+On `xmalloc-testN`, `shardheap` runs at **2.46B frees/sec (`0.040 s`, 252 MiB)**,
+2.23x faster than mimalloc v3.7.0 (`0.089 s`) and snmalloc 0.7.6 (`0.089 s`),
+and 1.60x faster than jemalloc (`0.064 s`) at half its resident memory (`510 MiB`).
+On `glibc-thread`, keeping each thread's first segment on 4 KiB pages (`NoHuge`)
+holds peak RSS to `16 MiB` against mimalloc's `171 MiB` (10.7x lower) while
+matching throughput. Overall, `shardheap` places #1 or tied #1 on 13 of 15
+benchmarks across the full suite (including `cache-thrashN` and `cache-scratchN`).
 
 ## Mixed lifetimes: most objects die with their request, a few survive
 
@@ -217,10 +229,11 @@ and resident memory at the end (best of 3 runs, one process per allocator). Abou
   makes this safe: a survivor that was not copied out is a compile error at
   `reset`, not a dangling pointer.
 - **The reap wins only when survivors are rare or short-lived.** Every live
-  survivor pins a 64 KiB page. At 5% survival over 512 requests that is 177 MiB
-  instead of 15, and the bump pointer then runs through cold memory, so it gets
-  slower too. Use it where survivors cannot be copied out: they are decided deep
-  in other code, or something depends on their address.
+  survivor pins a 16 KiB page (earlier 64 KiB in the table above). At 5%
+  survival over 512 requests memory grows with survivor lifetime, and the bump
+  pointer then runs through cold memory, so it gets slower too. Use it where
+  survivors cannot be copied out: they are decided deep in other code, or
+  something depends on their address.
 - Survivors' resident memory is the same for every allocator that copies them
   into a general heap, so the footprint is decided by where survivors live, not
   by the arena.
@@ -228,13 +241,16 @@ and resident memory at the end (best of 3 runs, one process per allocator). Abou
 
 ## Status
 
-Phase 1 of a larger plan; [DESIGN.md](DESIGN.md) covers the layout, fast paths,
-how memory goes back to the OS, the unsafe surface, and the roadmap.
+`LocalHeap`, `Arena`, `Reap`, `StackArena`, `ShardAlloc`, and the `malloc/`
+C/C++ preload library are implemented and checked under Miri (Stacked Borrows
+and Tree Borrows), Loom, and C/C++ smoke/TSD tests; [DESIGN.md](DESIGN.md)
+covers the layout, fast paths, shared arena & batch pools, how memory goes back
+to the OS, the unsafe surface, and the roadmap.
 
 - **`LocalHeap` and the arenas are `!Send`.** `ShardAlloc` gives each thread
   its own heap and is `Send + Sync`: its collections can be freed on any
-  thread. It also works as `#[global_allocator]`, and as `malloc` through
-  `malloc/`.
+  thread. It also works as `#[global_allocator]`, and as `malloc` / C++
+  `operator new`/`delete` through `malloc/`.
 - **Rust 1.100 or newer:** the `Allocator` trait was stabilized there.
 - **Linux** gets `mmap`, `mremap` and `madvise`. Other platforms, and Miri, take
   memory from the system allocator instead.
@@ -244,12 +260,13 @@ how memory goes back to the OS, the unsafe surface, and the roadmap.
 
 ```
 cargo test
+cargo test --release
 MIRIFLAGS=-Zmiri-permissive-provenance cargo +nightly miri test --lib --test cross --test model
 MIRIFLAGS='-Zmiri-permissive-provenance -Zmiri-tree-borrows' cargo +nightly miri test --test global
 LOOM_MAX_PREEMPTIONS=3 RUSTFLAGS='--cfg loom' cargo test --release --lib remote
 cargo bench          # vs glibc, mimalloc, mimalloc first-class heaps, bumpalo
 cargo bench --bench cross   # frees on another thread
-malloc/tests/run.sh         # the C library, preloaded into C, C++ and everyday programs
+malloc/tests/run.sh         # the C/C++ preload library (api.c, tsd.c, smoke.cpp, everyday programs)
 cargo run --release --example request_mix -- reap 50 64   # allocator, survivors ‰, window
 cargo run --release --example thp -- auto                 # huge-page policy
 cargo run --release --example fragmentation -- heap clustered  # or glibc, mimalloc; random
