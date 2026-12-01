@@ -4,7 +4,7 @@
 # first error.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-RUSTFLAGS='-Z tls-model=initial-exec -C link-arg=-Wl,-Bsymbolic' CARGO_TARGET_DIR=target-malloc \
+RUSTFLAGS='-Z tls-model=initial-exec -C link-arg=-Wl,-Bsymbolic -C llvm-args=-align-loops=64 -C llvm-args=-align-all-functions=6' CARGO_TARGET_DIR=target-malloc \
     cargo +nightly build --release -p shardheap-malloc
 LIB=$PWD/target-malloc/release/libshardheap_malloc.so
 OUT=$(mktemp -d)

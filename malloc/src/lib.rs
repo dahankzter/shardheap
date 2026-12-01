@@ -2,7 +2,7 @@
 //! [`ShardAlloc`], built as a shared library for `LD_PRELOAD`:
 //!
 //! ```text
-//! RUSTFLAGS='-Z tls-model=initial-exec -C link-arg=-Wl,-Bsymbolic' \
+//! RUSTFLAGS='-Z tls-model=initial-exec -C link-arg=-Wl,-Bsymbolic -C llvm-args=-align-loops=64 -C llvm-args=-align-all-functions=6' \
 //!     CARGO_TARGET_DIR=target-malloc cargo +nightly build --release -p shardheap-malloc
 //! LD_PRELOAD=target-malloc/release/libshardheap_malloc.so some-program
 //! ```

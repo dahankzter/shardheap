@@ -440,18 +440,18 @@ fn maintain_purges_idle_memory() {
             b
         })
         .collect();
-    // Keep every 64th block: no page empties into a whole free segment, but
-    // most pages do empty.
+    // Keep every 256th block (one per ~1 MiB segment): no segment empties
+    // completely, while ~94% of adaptive 64 KiB pages do empty and purge.
     let (keep, free): (Vec<_>, Vec<_>) = blocks
         .into_iter()
         .enumerate()
-        .partition(|(i, _)| i % 64 == 0);
+        .partition(|(i, _)| i % 256 == 0);
     for &(_, b) in &free {
         // SAFETY: allocated above with `l`.
         unsafe { heap.deallocate(b, l) };
     }
-    // Blocks sharing a 16 KiB slot with a kept block stay resident; the
-    // others are in pages that emptied. (4 KiB blocks: one-slot pages.)
+    // Exclude blocks sharing the same 16 KiB slot as a kept block; sibling
+    // slots in the same adaptive 64 KiB page remain < 1/16 of `free`.
     let slot = |b: &NonNull<u8>| b.addr().get() >> 14;
     let pinned: std::collections::HashSet<_> = keep.iter().map(|(_, b)| slot(b)).collect();
     let free: Vec<_> = free

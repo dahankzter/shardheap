@@ -18,14 +18,6 @@ pub(crate) const NO_ARENA: u16 = u16::MAX;
 
 pub(crate) const MAGIC: usize = 0x5348_4152_4448_4550; // "SHARDHEP"
 
-/// Bias subtracted from [`Page::used`] while a page is full (unlinked from its
-/// class queue). Queued pages store `live_count - 1` (`-1` when empty, `0..cap`
-/// when `1..=cap` live); unlinked pages store `live_count - 1 - FULL_BIAS`
-/// (`< -2^28`). On free, `used -= 1`; `used < 0` then fires iff the page either
-/// became empty (`used == -1`) or is unlinked (`used < -2^28`), letting LLVM
-/// emit a 2-instruction `decl [mem]; js slow` on x86-64.
-pub(crate) const FULL_BIAS: i32 = 1 << 29;
-
 /// A free block; its first word links to the next free block.
 #[repr(C)]
 pub(crate) struct Block {
@@ -43,7 +35,11 @@ pub(crate) struct Page {
     pub(crate) bump: *mut u8,
     /// Exclusive end of the virgin tail (`start + capacity * block_size`).
     pub(crate) bump_end: *mut u8,
-    /// `live_count - 1` when queued (`-1` when empty), minus [`FULL_BIAS`] when unlinked.
+    /// `live_count - 1` when `sleep_wake == 0` (`-1` when empty, `0..cap` when
+    /// `1..=cap` live); when a full small page is sleeping (`sleep_wake = w > 0`),
+    /// stores `live_count - 1 - (capacity - w)` (starting at `w - 1` when full),
+    /// so `used -= 1; if used < 0` fires on the `w`-th free via a 2-instruction
+    /// `decl [mem]; js slow` on x86-64.
     pub(crate) used: i32,
     /// Block size in bytes (`<= MAX_MEDIUM`).
     pub(crate) block_size: u32,
@@ -56,10 +52,12 @@ pub(crate) struct Page {
     /// Nonzero iff the virgin tail `bump..bump_end` is guaranteed all-zero
     /// (came from fresh OS `mmap` or `MADV_DONTNEED` slots).
     pub(crate) bump_zero: u8,
-    pub(crate) _pad: u8,
+    /// Waking hysteresis threshold (`1..=32`) while a full small page is
+    /// unlinked from its class queue; `0` for queued, medium, and reap pages.
+    pub(crate) sleep_wake: u8,
     /// Heap tick at which the page last became empty while kept for reuse.
     pub(crate) idle_since: u64,
-    /// Neighbours in the heap's queue for this class.
+    /// Neighbours in the heap's queue for this class (`prev != null` iff queued).
     pub(crate) next: *mut Page,
     pub(crate) prev: *mut Page,
 }
@@ -67,17 +65,18 @@ pub(crate) struct Page {
 impl Page {
     #[inline(always)]
     pub(crate) fn used_count(&self) -> u32 {
-        let biased = if self.in_queue() {
-            self.used
+        let live = if self.sleep_wake != 0 {
+            self.capacity as i32 - self.sleep_wake as i32 + self.used + 1
         } else {
-            self.used + FULL_BIAS
+            self.used + 1
         };
-        (biased + 1) as u32
+        debug_assert!(live >= 0);
+        live as u32
     }
 
     #[inline(always)]
     pub(crate) fn in_queue(&self) -> bool {
-        self.used > -(FULL_BIAS / 2)
+        !self.prev.is_null()
     }
 }
 
@@ -94,14 +93,14 @@ static EMPTY_PAGE: EmptyPage = EmptyPage(Page {
     free: ptr::null_mut(),
     bump: ptr::null_mut(),
     bump_end: ptr::null_mut(),
-    used: -FULL_BIAS - 1,
+    used: -1,
     block_size: 0,
     capacity: 0,
     head_back: 0,
     class: 0,
     span: 0,
     bump_zero: 0,
-    _pad: 0,
+    sleep_wake: 0,
     idle_since: 0,
     next: ptr::null_mut(),
     prev: ptr::null_mut(),

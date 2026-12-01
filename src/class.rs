@@ -32,8 +32,8 @@ pub(crate) const DIRECT_MAX: usize = 1024;
 pub(crate) const DIRECT_SLOTS: usize = DIRECT_MAX / 16 + 1;
 /// Highest size class covered by the direct lookup table (`size_of(31) == 1024`).
 pub(crate) const DIRECT_MAX_CLASS: usize = 31;
-/// Highest size class whose pages always span a single 16 KiB slot (`size_of(47) == 4096`).
-pub(crate) const MAX_SINGLE_SLOT_CLASS: usize = 47;
+/// Highest size class whose base span is a single 16 KiB slot (`size_of(47) == 4096`).
+pub(crate) const MAX_BASE_SINGLE_SLOT_CLASS: usize = 47;
 
 /// Minimum number of blocks a multi-slot page should hold.
 const MIN_BLOCKS_PER_PAGE: usize = 4;
@@ -60,8 +60,8 @@ const SIZES: [usize; NUM_CLASSES] = {
 
 const _: () = assert!(SIZES[NUM_CLASSES - 1] == MAX_SMALL);
 const _: () = assert!(SIZES[DIRECT_MAX_CLASS] == DIRECT_MAX);
-const _: () = assert!(SIZES[MAX_SINGLE_SLOT_CLASS] * MIN_BLOCKS_PER_PAGE <= SLOT_SIZE);
-const _: () = assert!(SIZES[MAX_SINGLE_SLOT_CLASS + 1] * MIN_BLOCKS_PER_PAGE > SLOT_SIZE);
+const _: () = assert!(SIZES[MAX_BASE_SINGLE_SLOT_CLASS] * MIN_BLOCKS_PER_PAGE <= SLOT_SIZE);
+const _: () = assert!(SIZES[MAX_BASE_SINGLE_SLOT_CLASS + 1] * MIN_BLOCKS_PER_PAGE > SLOT_SIZE);
 
 /// Inclusive range `(lo, hi)` of indices in `direct[0..DIRECT_SLOTS]` that map
 /// to class `c` (`c <= DIRECT_MAX_CLASS`). Index `0` aliases class `0` so
@@ -139,16 +139,37 @@ pub(crate) fn medium_slots(size: usize) -> usize {
     size.div_ceil(SLOT_SIZE)
 }
 
-/// Number of 16 KiB slots a page of class `c` spans.
+/// Number of 16 KiB slots a page of class `c` spans by default (base span).
 pub(crate) fn span_slots(c: usize) -> usize {
     (size_of(c) * MIN_BLOCKS_PER_PAGE)
         .div_ceil(SLOT_SIZE)
         .max(1)
 }
 
-/// Number of blocks in a page of class `c`.
+/// Adaptive slot count for a new page of class `c` when `active_pages` pages
+/// of that class are already live: starts lean at `span_slots(c)` (`16 KiB` for
+/// classes `<= 4 KiB`) so cold/multi-thread heaps stay tiny, then scales
+/// `2 -> 4` slots (`32 -> 64 KiB`) for hot classes.
+#[inline(always)]
+pub(crate) fn adaptive_span_slots(c: usize, active_pages: u16) -> usize {
+    let base = span_slots(c);
+    match active_pages {
+        0 => base,
+        1 => base.max(2),
+        _ => base.max(4),
+    }
+}
+
+/// Number of blocks in a page of class `c` spanning `slots` slots.
+#[inline(always)]
+pub(crate) fn capacity_for_span(c: usize, slots: usize) -> usize {
+    slots * SLOT_SIZE / size_of(c)
+}
+
+/// Number of blocks in a base-span page of class `c`.
+#[cfg(test)]
 pub(crate) fn capacity(c: usize) -> usize {
-    span_slots(c) * SLOT_SIZE / size_of(c)
+    capacity_for_span(c, span_slots(c))
 }
 
 #[cfg(test)]

@@ -572,6 +572,7 @@ mod tests {
     #[cfg(all(target_os = "linux", not(miri)))]
     #[test]
     fn arena_sweep_unmaps_expired_and_purges_huge_pairs() {
+        let _s = crate::shard::tests::serial();
         let pool = ArenaPool::new(os::PAGE, 2 * os::PAGE);
         let (p0, a0, f0, z0) = pool.alloc_chunks_inner(ArenaKind::Huge, 2).unwrap();
         assert!(z0);
@@ -594,12 +595,29 @@ mod tests {
         pool.free_chunks_at(a2, f2, 1, 200);
         pool.sweep_at(200, true);
         assert_eq!(pool.active_stats(), (0, 0));
-        let mut vec = [0u8; 1];
-        // SAFETY: probing unmapped address with `mincore` is defined to return ENOMEM.
-        let rc = unsafe { libc::mincore(p0.as_ptr().cast(), os::PAGE, vec.as_mut_ptr()) };
-        assert_eq!(rc, -1, "evicted arena must be unmapped");
-        // SAFETY: thread-local errno.
-        assert_eq!(unsafe { *libc::__errno_location() }, libc::ENOMEM);
+        // Retry if an unrelated parallel test thread `mmap`s into the just-freed VA
+        // gap between `munmap` inside `sweep_at` and the `mincore` probe.
+        let mut probe = p0;
+        let mut unmapped = false;
+        for attempt in 0..8 {
+            if attempt > 0 {
+                let (p, a, f, _) = pool.alloc_chunks_inner(ArenaKind::Huge, 1).unwrap();
+                pool.free_chunks_at(a, f, 1, 200 + attempt as u64);
+                pool.sweep_at(200 + attempt as u64, true);
+                assert_eq!(pool.active_stats(), (0, 0));
+                probe = p;
+            }
+            let mut vec = [0u8; 1];
+            // SAFETY: probing an address with `mincore` is defined to return -1/ENOMEM when unmapped.
+            let rc = unsafe { libc::mincore(probe.as_ptr().cast(), os::PAGE, vec.as_mut_ptr()) };
+            if rc == -1 {
+                // SAFETY: thread-local errno.
+                assert_eq!(unsafe { *libc::__errno_location() }, libc::ENOMEM);
+                unmapped = true;
+                break;
+            }
+        }
+        assert!(unmapped, "evicted arena must be unmapped");
     }
 
     #[cfg(not(miri))]

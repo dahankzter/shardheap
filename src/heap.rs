@@ -13,9 +13,7 @@ use crate::remote::{Link, Msg};
 use crate::segmap;
 #[cfg(debug_assertions)]
 use crate::segment::MAGIC;
-use crate::segment::{
-    self, Block, FULL_BIAS, NO_ARENA, Page, SEGMENT_SIZE, SLOT_SIZE, SegAdvice, Segment,
-};
+use crate::segment::{self, Block, NO_ARENA, Page, SEGMENT_SIZE, SLOT_SIZE, SegAdvice, Segment};
 
 /// Empty segments kept mapped for reuse (~4 MiB of 1 MiB segments); further empty segments are released.
 const MAX_CACHED_SEGMENTS: usize = 4;
@@ -529,6 +527,10 @@ pub(crate) struct Inner {
     /// no read-modify-write to a shared counter.
     pub(crate) non_small_bytes: usize,
     pub(crate) stats: Stats,
+    /// Active (allocated, not yet released) pages per small size class, used
+    /// for adaptive page span scaling (`1 -> 2 -> 4` slots) and empty-page
+    /// retention policy.
+    class_pages: [u16; NUM_CLASSES],
     /// The reap's bump page, or null; see `reap.rs`.
     pub(crate) reap_page: *mut Page,
     /// Next free byte in `reap_page`.
@@ -776,6 +778,7 @@ impl Inner {
                 reap_pages: 0,
                 region_bytes: 0,
             },
+            class_pages: [0; NUM_CLASSES],
             reap_page: ptr::null_mut(),
             reap_ptr: ptr::null_mut(),
             reap_end: ptr::null_mut(),
@@ -1086,8 +1089,8 @@ impl Inner {
                 if let Some((p, is_zero)) = pop_or_bump_zero_info(page) {
                     return Ok((p, (*page).block_size as usize, is_zero));
                 }
-                // Full: leave the queue until blocks are freed.
-                self.unlink(page);
+                // Full: leave the queue and arm waking hysteresis.
+                self.sleep_full(page);
             }
             let page = self.new_page(c)?;
             let (p, is_zero) = pop_or_bump_zero_info(page).expect("a fresh page has free blocks");
@@ -1148,22 +1151,53 @@ impl Inner {
             (*page).block_size = bs as u32;
             (*page).capacity = 1;
             (*page).class = class::MEDIUM_CLASS;
-            (*page).used = -FULL_BIAS;
+            (*page).used = 0; // 1 live block, not queued
             Ok((slice(start, bs), all_zeroed))
         }
     }
 
     unsafe fn new_page(&mut self, c: usize) -> Result<*mut Page, AllocError> {
-        // SAFETY: `claim_span` returns a fresh page descriptor of this heap.
+        // SAFETY: `claim_*` returns a fresh page descriptor of this heap.
         unsafe {
-            let (page, _) = self.claim_span(class::span_slots(c))?;
+            let base_k = class::span_slots(c);
+            let want_k = class::adaptive_span_slots(c, self.class_pages[c]);
+            let (page, _) = if want_k > base_k {
+                // Try `want_k` in existing segments first; if none fits, step
+                // down `(k / 2).max(base_k)` until trying `base_k` so trailing
+                // holes (including `base_k == 3` in 8-12 KiB classes) are packed
+                // before mapping a fresh segment.
+                let mut found = None;
+                let mut k = want_k;
+                loop {
+                    if let Some(got) = self.try_claim_existing_span(k) {
+                        found = Some(got);
+                        break;
+                    }
+                    if k == base_k {
+                        break;
+                    }
+                    k = (k / 2).max(base_k);
+                }
+                match found {
+                    Some(got) => got,
+                    None => {
+                        let seg = self.new_segment()?;
+                        let slot = segment::find_span((*seg).used_slots, want_k)
+                            .expect("an empty segment fits any page");
+                        self.claim_slots(seg, slot, want_k)
+                    }
+                }
+            } else {
+                self.claim_span(base_k)?
+            };
+            let k = (*page).span as usize;
             let seg = segment::segment_of(page.cast());
             let first = segment::page_slot(seg, page);
-            for slot in first..first + (*page).span as usize {
+            for slot in first..first + k {
                 (*seg).classes[slot] = c as u8;
             }
             let bs = class::size_of(c);
-            let cap = class::capacity(c);
+            let cap = class::capacity_for_span(c, k);
             let start = segment::page_start(seg, page);
             (*page).bump = start;
             (*page).bump_end = start.add(cap * bs);
@@ -1171,8 +1205,25 @@ impl Inner {
             (*page).capacity = cap as u16;
             (*page).class = c as u8;
             (*page).used = -1; // 0 live blocks, queued
+            (*page).sleep_wake = 0;
+            self.class_pages[c] = self.class_pages[c].saturating_add(1);
             self.push_front(page);
             Ok(page)
+        }
+    }
+
+    /// Tries to claim `k` contiguous free slots from an already-mapped segment.
+    unsafe fn try_claim_existing_span(&mut self, k: usize) -> Option<(*mut Page, bool)> {
+        // SAFETY: the segment list holds live segments of this heap.
+        unsafe {
+            let mut seg = self.segments;
+            while !seg.is_null() {
+                if let Some(slot) = segment::find_span((*seg).used_slots, k) {
+                    return Some(self.claim_slots(seg, slot, k));
+                }
+                seg = (*seg).next;
+            }
+            None
         }
     }
 
@@ -1180,22 +1231,28 @@ impl Inner {
     /// fits) and returns `(head_page, all_zeroed)` with `span` and `bump_zero`
     /// set and every other field zero. The page is in no queue.
     pub(crate) unsafe fn claim_span(&mut self, k: usize) -> Result<(*mut Page, bool), AllocError> {
-        // SAFETY: the segment list holds live segments of this heap; a found span
-        // is free, and descriptors of free slots are zeroed by `release_page`.
+        // SAFETY: the segment list holds live segments of this heap.
         unsafe {
-            let mut seg = self.segments;
-            let (seg, slot) = loop {
-                if seg.is_null() {
-                    let seg = self.new_segment()?;
-                    let slot = segment::find_span((*seg).used_slots, k)
-                        .expect("an empty segment fits any page");
-                    break (seg, slot);
-                }
-                if let Some(slot) = segment::find_span((*seg).used_slots, k) {
-                    break (seg, slot);
-                }
-                seg = (*seg).next;
-            };
+            if let Some(got) = self.try_claim_existing_span(k) {
+                return Ok(got);
+            }
+            let seg = self.new_segment()?;
+            let slot =
+                segment::find_span((*seg).used_slots, k).expect("an empty segment fits any page");
+            Ok(self.claim_slots(seg, slot, k))
+        }
+    }
+
+    /// Marks `slot..slot + k` of `seg` used, initializes the head/tail
+    /// descriptors, and returns `(head_page, all_zeroed)`.
+    unsafe fn claim_slots(
+        &mut self,
+        seg: *mut Segment,
+        slot: usize,
+        k: usize,
+    ) -> (*mut Page, bool) {
+        // SAFETY: `seg` is a live segment of this heap and `slot..slot + k` are free.
+        unsafe {
             if (*seg).used_slots == 1 {
                 self.stats.empty_segments -= 1;
             }
@@ -1217,7 +1274,7 @@ impl Inner {
             }
             (*page).span = k as u8;
             (*page).bump_zero = all_zeroed as u8;
-            Ok((page, all_zeroed))
+            (page, all_zeroed)
         }
     }
 
@@ -1594,27 +1651,6 @@ impl Inner {
         // by some heap, so its page or large header is readable; `this` is
         // dereferenced only once it matches the block's owner stamp.
         unsafe {
-            if size <= 4096 && align <= 4096 {
-                // Every layout with size <= 4 KiB and align <= 4 KiB maps to a
-                // single-slot class (<= MAX_SINGLE_SLOT_CLASS): skip `class_of`.
-                let seg = segment::segment_of(p);
-                let owner = (*seg).owner;
-                if owner != this.cast() {
-                    return foreign(owner, small_msg(p));
-                }
-                let page = segment::page_of_single(seg, p);
-                #[cfg(debug_assertions)]
-                {
-                    debug_assert_eq!((*seg).magic, MAGIC, "pointer not from a LocalHeap");
-                    debug_assert_eq!(
-                        (*page).class as usize,
-                        class::class_for(layout).unwrap(),
-                        "deallocated with a different layout"
-                    );
-                }
-                (*this).free_block(page, p);
-                return;
-            }
             if size <= class::MAX_MEDIUM && align <= SLOT_SIZE {
                 let seg = segment::segment_of(p);
                 let owner = (*seg).owner;
@@ -1670,21 +1706,6 @@ impl Inner {
         let align = layout.align();
         // SAFETY: caller's contract: `p` was allocated here with a fitting layout.
         unsafe {
-            if size <= 4096 && align <= 4096 {
-                let seg = segment::segment_of(p);
-                let page = segment::page_of_single(seg, p);
-                #[cfg(debug_assertions)]
-                {
-                    debug_assert_eq!((*seg).magic, MAGIC, "pointer not from a LocalHeap");
-                    debug_assert_eq!(
-                        (*page).class as usize,
-                        class::class_for(layout).unwrap(),
-                        "deallocated with a different layout"
-                    );
-                }
-                self.free_block(page, p);
-                return;
-            }
             if size <= class::MAX_MEDIUM && align <= SLOT_SIZE {
                 let seg = segment::segment_of(p);
                 let page = segment::page_of(seg, p);
@@ -1718,9 +1739,9 @@ impl Inner {
             (*b).next = (*page).free;
             (*page).free = b;
             debug_assert!((*page).used_count() > 0, "double free");
-            // `used` stores `live_count - 1` (minus `FULL_BIAS` when unlinked),
-            // so `used.wrapping_sub(1) < 0` fires iff the page became empty or
-            // was full, compiling to 2-instruction `decl [mem]; js slow` on x86-64.
+            // `used` stores `live_count - 1` when queued (or `w - 1` when sleeping
+            // full), so `used.wrapping_sub(1) < 0` fires iff the page became empty
+            // or crossed its waking threshold, compiling to 2-insn `decl [mem]; js slow`.
             let used = (*page).used.wrapping_sub(1);
             (*page).used = used;
             if used < 0 {
@@ -1822,6 +1843,27 @@ impl Inner {
         m
     }
 
+    /// Whether an emptied page of small class `c` should stay queued briefly
+    /// (`RETIRE_DELAY`) rather than returning its slots immediately.
+    #[inline(always)]
+    fn should_keep_empty(&self, c: usize) -> bool {
+        if c <= class::DIRECT_MAX_CLASS {
+            // Keep up to 2 empty pages for hot <=1 KiB classes to eliminate
+            // page-boundary churn (e.g. `glibc-simple`).
+            self.class_pages[c] <= 2
+        } else if c <= class::MAX_BASE_SINGLE_SLOT_CLASS {
+            // 1 KiB..=4 KiB: keep 1 empty page.
+            self.class_pages[c] <= 1
+        } else {
+            // Release empty >4 KiB multi-slot pages immediately while the heap
+            // fits in a single segment so rare large-small allocations don't
+            // pin slots and spill lean threads (e.g. `glibc-thread`) into a 2nd
+            // Huge segment; once multi-segment (e.g. `rptestN`), keep 1 warm
+            // empty page to preserve L2 locality.
+            self.stats.segments > 1 && self.class_pages[c] <= 1
+        }
+    }
+
     #[cold]
     #[inline(never)]
     unsafe extern "C" fn free_small_slow(&mut self, page: *mut Page) {
@@ -1831,38 +1873,39 @@ impl Inner {
                 self.release_page(page);
                 return;
             }
-            let used = (*page).used_count();
-            if !(*page).in_queue() {
-                if used == 0 {
+            let w = (*page).sleep_wake;
+            if w != 0 {
+                (*page).sleep_wake = 0;
+                let live = (*page).capacity as i32 - w as i32 + (*page).used + 1;
+                debug_assert!(live >= 0, "double free in sleeping page");
+                (*page).used = live - 1;
+                if live == 0 {
                     let c = (*page).class as usize;
-                    if segment::is_empty_page(self.queues[c]) {
+                    if self.should_keep_empty(c) {
                         self.push_front(page);
                         (*page).idle_since = self.tick;
                     } else {
                         self.release_page(page);
                     }
                 } else {
-                    // Was full and just got room: link at the back of the queue
-                    // immediately (clearing `FULL_BIT` so subsequent frees stay
-                    // on the fast path while it waits behind the active head).
+                    // Woke with >= w free blocks: link at the back of the queue
+                    // so the active head keeps serving first.
                     self.push_back(page);
                 }
                 return;
             }
-            if used == 0 {
-                self.retire(page);
-            }
+            debug_assert_eq!((*page).used, -1);
+            self.retire(page);
         }
     }
 
-    /// Returns an empty page's slots to its segment. The only page of its class is
-    /// kept for `RETIRE_DELAY` instead, which avoids thrashing when a workload
-    /// keeps crossing a page boundary.
+    /// Returns an empty page's slots to its segment, or keeps it for
+    /// `RETIRE_DELAY` when [`Self::should_keep_empty`] allows it.
     unsafe fn retire(&mut self, page: *mut Page) {
-        // SAFETY: `page` is a live, empty page of this heap.
+        // SAFETY: `page` is a live, empty, queued page of this heap.
         unsafe {
             let c = (*page).class as usize;
-            if self.queues[c] == page && (*page).next.is_null() {
+            if self.should_keep_empty(c) {
                 (*page).idle_since = self.tick;
                 return;
             }
@@ -1875,8 +1918,12 @@ impl Inner {
         // SAFETY: `page` is a live, empty page of this heap.
         unsafe {
             debug_assert_eq!((*page).used_count(), 0);
-            if ((*page).class as usize) < NUM_CLASSES && (*page).in_queue() {
-                self.unlink(page);
+            let c = (*page).class as usize;
+            if c < NUM_CLASSES {
+                if (*page).in_queue() {
+                    self.unlink(page);
+                }
+                self.class_pages[c] = self.class_pages[c].saturating_sub(1);
             }
             let seg = segment::segment_of(page.cast());
             let slot = segment::page_slot(seg, page);
@@ -2010,6 +2057,8 @@ impl Inner {
     unsafe fn push_back(&mut self, page: *mut Page) {
         // SAFETY: `page` is a live page not currently in a queue.
         unsafe {
+            debug_assert!(!(*page).in_queue());
+            debug_assert_eq!((*page).sleep_wake, 0);
             let head = self.queues[(*page).class as usize];
             if segment::is_empty_page(head) {
                 return self.push_front(page);
@@ -2019,15 +2068,14 @@ impl Inner {
             (*page).prev = tail;
             (*page).next = ptr::null_mut();
             (*head).prev = page;
-            if !(*page).in_queue() {
-                (*page).used += FULL_BIAS;
-            }
         }
     }
 
     unsafe fn push_front(&mut self, page: *mut Page) {
         // SAFETY: `page` is a live page not currently in a queue.
         unsafe {
+            debug_assert!(!(*page).in_queue());
+            debug_assert_eq!((*page).sleep_wake, 0);
             let c = (*page).class as usize;
             let head = self.queues[c];
             if segment::is_empty_page(head) {
@@ -2038,9 +2086,6 @@ impl Inner {
                 (*page).prev = (*head).prev; // the tail
                 (*head).prev = page;
             }
-            if !(*page).in_queue() {
-                (*page).used += FULL_BIAS;
-            }
             self.set_queue_head(c, page);
         }
     }
@@ -2048,6 +2093,7 @@ impl Inner {
     unsafe fn unlink(&mut self, page: *mut Page) {
         // SAFETY: `page` is a live page currently in its class queue.
         unsafe {
+            debug_assert!((*page).in_queue());
             let c = (*page).class as usize;
             let head = self.queues[c];
             let (prev, next) = ((*page).prev, (*page).next);
@@ -2068,9 +2114,20 @@ impl Inner {
             }
             (*page).prev = ptr::null_mut();
             (*page).next = ptr::null_mut();
-            if (*page).in_queue() {
-                (*page).used -= FULL_BIAS;
-            }
+        }
+    }
+
+    /// Unlinks a full small page from its class queue and arms waking
+    /// hysteresis (`sleep_wake = (capacity / 4).clamp(1, 32)`).
+    unsafe fn sleep_full(&mut self, page: *mut Page) {
+        // SAFETY: `page` is a live, full, queued small page of this heap.
+        unsafe {
+            debug_assert_eq!((*page).sleep_wake, 0);
+            debug_assert_eq!((*page).used_count(), (*page).capacity as u32);
+            self.unlink(page);
+            let w = ((*page).capacity as usize / 4).clamp(1, 32) as u8;
+            (*page).sleep_wake = w;
+            (*page).used = (w as i32) - 1;
         }
     }
 
@@ -2179,20 +2236,43 @@ impl Inner {
         }
     }
 
-    /// Releases every kept empty page idle for at least `delay` ticks. Empty pages
-    /// other than a class's only page are released immediately by `retire`, so
-    /// only queue heads need checking.
+    /// Releases every kept empty page idle for at least `delay` ticks.
+    ///
+    /// Strict O(`NUM_CLASSES`): `new_page(c)` is only ever called when
+    /// `queues[c]` is empty, and `should_keep_empty(c)` only keeps an empty
+    /// page while `class_pages[c] <= 2`, so any class with `class_pages[c] > 2`
+    /// has zero kept empty pages and any eligible class has at most 2 nodes.
     pub(crate) unsafe fn release_kept_pages(&mut self, delay: u64) {
-        // SAFETY: queue heads are live pages of this heap.
+        // SAFETY: class queues hold live pages of this heap.
         unsafe {
             for c in 0..NUM_CLASSES {
-                let page = self.queues[c];
-                if !segment::is_empty_page(page)
-                    && (*page).used_count() == 0
-                    && (*page).next.is_null()
-                    && self.tick - (*page).idle_since >= delay
-                {
-                    self.release_page(page);
+                let mut page = self.queues[c];
+                if segment::is_empty_page(page) {
+                    continue;
+                }
+                if self.class_pages[c] > 2 {
+                    #[cfg(debug_assertions)]
+                    {
+                        let mut p = page;
+                        while !p.is_null() {
+                            debug_assert!(
+                                (*p).used_count() > 0,
+                                "class {c} with {} pages must not retain an empty page",
+                                self.class_pages[c]
+                            );
+                            p = (*p).next;
+                        }
+                    }
+                    continue;
+                }
+                while !page.is_null() {
+                    let next = (*page).next;
+                    if (*page).used_count() == 0
+                        && self.tick.saturating_sub((*page).idle_since) >= delay
+                    {
+                        self.release_page(page);
+                    }
+                    page = next;
                 }
             }
         }
@@ -2245,6 +2325,7 @@ impl Inner {
             self.release_large();
             self.direct = [segment::empty_page(); DIRECT_SLOTS];
             self.queues = [segment::empty_page(); NUM_CLASSES];
+            self.class_pages = [0; NUM_CLASSES];
             self.forget_reap();
             let mut kept = 0;
             let mut seg = self.segments;
@@ -2977,30 +3058,47 @@ mod tests {
 
     const L: Layout = Layout::new::<[u8; 1024]>();
 
-    /// A heap with four pages of 1 KiB blocks (the fourth keeps a page of the
-    /// class in the queue, so emptied pages are released at once), and the
-    /// blocks of the second page freed. Returns the heap, the live blocks and
-    /// the slot mask of the freed page.
-    fn heap_with_a_free_page() -> (LocalHeap, Vec<NonNull<u8>>, *mut Segment, u64) {
+    struct FreePageFixture {
+        heap: LocalHeap,
+        blocks: Vec<(NonNull<u8>, u8)>,
+        seg: *mut Segment,
+        mask: u64,
+        cap4: usize,
+    }
+
+    /// A heap with four pages of 1 KiB blocks (adaptive spans 1, 2, 4, 4 slots;
+    /// the fourth keeps `class_pages > 2`, so freeing the 4-slot third page
+    /// releases it immediately).
+    fn heap_with_a_free_page() -> FreePageFixture {
         let heap = LocalHeap::with_huge_pages(HugePages::Never);
         let c = class::class_for(L).unwrap();
-        let per_page = class::capacity(c);
-        let mut blocks: Vec<_> = (0..3 * per_page + 1)
+        let cap1 = class::capacity_for_span(c, 1); // 16
+        let cap2 = class::capacity_for_span(c, 2); // 32
+        let cap3 = class::capacity_for_span(c, 4); // 64
+        let p3_start = cap1 + cap2;
+        let mut blocks: Vec<_> = (0..p3_start + cap3 + 1)
             .map(|i| {
                 let p = heap.allocate(L).unwrap().cast::<u8>();
+                let tag = i as u8;
                 // SAFETY: fresh block of 1 KiB.
-                unsafe { p.as_ptr().write_bytes(i as u8, L.size()) };
-                p
+                unsafe { p.as_ptr().write_bytes(tag, L.size()) };
+                (p, tag)
             })
             .collect();
-        let seg = segment::segment_of(blocks[0].as_ptr());
-        let slot = (blocks[per_page].addr().get() - seg.addr()) / SLOT_SIZE;
-        let mask = segment::span_mask(slot, class::span_slots(c));
-        for b in blocks.drain(per_page..2 * per_page) {
+        let seg = segment::segment_of(blocks[0].0.as_ptr());
+        let slot = (blocks[p3_start].0.addr().get() - seg.addr()) / SLOT_SIZE;
+        let mask = segment::span_mask(slot, 4);
+        for (b, _) in blocks.drain(p3_start..p3_start + cap3) {
             // SAFETY: allocated above with `L`.
             unsafe { heap.deallocate(b, L) };
         }
-        (heap, blocks, seg, mask)
+        FreePageFixture {
+            heap,
+            blocks,
+            seg,
+            mask,
+            cap4: cap3,
+        }
     }
 
     fn end_epoch(heap: &LocalHeap) {
@@ -3020,7 +3118,13 @@ mod tests {
 
     #[test]
     fn free_slots_are_purged_after_a_whole_idle_epoch() {
-        let (heap, blocks, seg, mask) = heap_with_a_free_page();
+        let FreePageFixture {
+            heap,
+            blocks,
+            seg,
+            mask,
+            cap4,
+        } = heap_with_a_free_page();
         assert_eq!(slots(seg), (mask, 0, 0), "released slots start dirty");
         end_epoch(&heap);
         assert_eq!(slots(seg), (0, mask, 0), "then stale for one epoch");
@@ -3030,7 +3134,7 @@ mod tests {
 
         // Claiming the purged slots again is a refault: the epoch doubles, then
         // shrinks back after an epoch without one.
-        let again: Vec<_> = (0..class::capacity(class::class_for(L).unwrap()))
+        let again: Vec<_> = (0..cap4)
             .map(|_| heap.allocate(L).unwrap().cast::<u8>())
             .collect();
         assert_eq!(slots(seg), (0, 0, 0));
@@ -3043,7 +3147,7 @@ mod tests {
         end_epoch(&heap);
         assert_eq!(epoch_shift(&heap), 0);
 
-        for b in blocks.into_iter().chain(again) {
+        for b in blocks.into_iter().map(|(p, _)| p).chain(again) {
             // SAFETY: allocated with `L`.
             unsafe { heap.deallocate(b, L) };
         }
@@ -3051,12 +3155,18 @@ mod tests {
 
     #[test]
     fn claimed_slots_leave_every_set() {
-        let (heap, blocks, seg, mask) = heap_with_a_free_page();
+        let FreePageFixture {
+            heap,
+            blocks,
+            seg,
+            mask,
+            cap4,
+        } = heap_with_a_free_page();
         end_epoch(&heap);
         assert_eq!(slots(seg), (0, mask, 0));
-        // The fourth page takes all but one; the rest needs a new page, which
-        // takes the lowest free slots: the freed page's.
-        let again: Vec<_> = (0..class::capacity(class::class_for(L).unwrap()))
+        // The fourth page takes all but one; the rest needs a new 4-slot page,
+        // which takes the lowest free 4-slot run: the freed page's.
+        let again: Vec<_> = (0..cap4)
             .map(|_| heap.allocate(L).unwrap().cast::<u8>())
             .collect();
         assert_eq!(slots(seg), (0, 0, 0), "the free page's slots were claimed");
@@ -3065,7 +3175,7 @@ mod tests {
             !unsafe { heap.inner().refaulted },
             "stale slots were still resident"
         );
-        for b in blocks.into_iter().chain(again) {
+        for b in blocks.into_iter().map(|(p, _)| p).chain(again) {
             // SAFETY: allocated with `L`.
             unsafe { heap.deallocate(b, L) };
         }
@@ -3106,6 +3216,8 @@ mod tests {
 
     #[test]
     fn owned_frees_and_resizes_pass_the_owner_check() {
+        #[cfg(not(loom))]
+        let _s = crate::shard::tests::serial();
         let heap = LocalHeap::new();
         let this = heap.inner.get();
         // SAFETY: no other reference to the inner heap is live; the heap does
@@ -3221,16 +3333,24 @@ mod tests {
     fn a_page_that_gets_room_again_waits_behind_the_others() {
         let heap = LocalHeap::new();
         let l = Layout::new::<[u8; 1024]>();
-        let per_page = class::capacity(class::class_of(1024));
-        // Two full pages, then a third, half full, at the head of the queue.
-        let blocks: Vec<NonNull<u8>> = (0..2 * per_page + per_page / 2)
+        let c = class::class_of(1024);
+        let cap1 = class::capacity_for_span(c, 1); // 16
+        let cap2 = class::capacity_for_span(c, 2); // 32
+        let cap3 = class::capacity_for_span(c, 4); // 64
+        // Two full pages (16 + 32), then a third (64), half full, at the head.
+        let blocks: Vec<NonNull<u8>> = (0..cap1 + cap2 + cap3 / 2)
             .map(|_| heap.allocate(l).unwrap().cast())
             .collect();
-        // One block back in each full page: both return to the queue.
-        let freed = [blocks[0], blocks[per_page]];
+        // Free enough blocks in each full page to cross waking hysteresis so both
+        // wake and return to the back of the queue.
+        let w1 = (cap1 / 4).clamp(1, 32);
+        let w2 = (cap2 / 4).clamp(1, 32);
+        let mut freed = Vec::new();
+        freed.extend_from_slice(&blocks[0..w1]);
+        freed.extend_from_slice(&blocks[cap1..cap1 + w2]);
         // SAFETY: live blocks allocated with `l`.
         unsafe { freed.iter().for_each(|&b| heap.deallocate(b, l)) };
-        // The head keeps serving; the pages with one free block wait.
+        // The head keeps serving; the woken pages wait behind it.
         let next = heap.allocate(l).unwrap().cast::<u8>();
         assert!(
             !freed.contains(&next),
@@ -3290,32 +3410,103 @@ mod tests {
     // ---- Wave 3 regression tests (T2, T3, T5, medium spans, virgin-zero) ----
 
     #[test]
-    fn t3_single_slot_fast_path_precondition_holds_exhaustively() {
-        // Every size in 1..=4096 with power-of-two align <= 4096 maps to a single-slot class (<= 47).
-        let mut align = 1usize;
-        while align <= 4096 {
-            let step = if cfg!(miri) { 257 } else { 1 };
-            let mut size = 1usize;
-            while size <= 4096 {
-                let l = Layout::from_size_align(size, align).unwrap();
-                let c = class::class_for(l).unwrap();
+    fn t3_adaptive_span_and_head_back_invariant() {
+        // Every small class with adaptive page scaling (0, 1, 2, 10 active pages)
+        // stays within valid span/capacity/head_back bounds.
+        for c in 0..NUM_CLASSES {
+            for active in [0u16, 1, 2, 10] {
+                let span = class::adaptive_span_slots(c, active);
                 assert!(
-                    c <= class::MAX_SINGLE_SLOT_CLASS,
-                    "size={size} align={align} -> class {c} > {}",
-                    class::MAX_SINGLE_SLOT_CLASS
+                    (1..=32).contains(&span),
+                    "class {c} active {active} span {span}"
                 );
-                assert_eq!(class::span_slots(c), 1);
-                size += step;
+                let cap = class::capacity_for_span(c, span);
+                assert!(
+                    cap >= 4 && cap <= u16::MAX as usize,
+                    "class {c} span {span} cap {cap}"
+                );
+                assert!(
+                    (span - 1) * core::mem::size_of::<Page>() <= u16::MAX as usize,
+                    "head_back fits u16"
+                );
             }
-            align <<= 1;
         }
-        // Confirm align = 8192 exceeds MAX_SINGLE_SLOT_CLASS.
-        let l8k = Layout::from_size_align(1, 8192).unwrap();
-        assert!(class::class_for(l8k).unwrap() > class::MAX_SINGLE_SLOT_CLASS);
+        // Verify `page_of` resolves every slot of adaptive 1/2/4-slot pages back to head.
+        let heap = LocalHeap::new();
+        let l = Layout::new::<[u8; 1024]>();
+        let mut blocks = Vec::new();
+        // 16 + 32 + 64 = 112 blocks span pages of 1, 2, and 4 slots.
+        for _ in 0..(16 + 32 + 64) {
+            blocks.push(heap.allocate(l).unwrap().cast::<u8>());
+        }
+        // SAFETY: live blocks of `heap`.
+        unsafe {
+            let p1 = segment::page_of(segment::segment_of(blocks[0].as_ptr()), blocks[0].as_ptr());
+            let p2 = segment::page_of(
+                segment::segment_of(blocks[16].as_ptr()),
+                blocks[16].as_ptr(),
+            );
+            let p3 = segment::page_of(
+                segment::segment_of(blocks[48].as_ptr()),
+                blocks[48].as_ptr(),
+            );
+            assert_eq!(((*p1).span, (*p2).span, (*p3).span), (1, 2, 4));
+            for &b in &blocks[48..112] {
+                assert_eq!(
+                    segment::page_of(segment::segment_of(b.as_ptr()), b.as_ptr()),
+                    p3
+                );
+            }
+            for b in blocks {
+                heap.deallocate(b, l);
+            }
+        }
+        assert_eq!(heap.stats().allocated_bytes, 0);
+
+        // Regression test for I2: a `base_k == 3` class (10 KiB) scaling to
+        // `want_k == 4` must fall back to a 3-slot hole before mapping segment #2.
+        let heap = LocalHeap::new();
+        let l10k = Layout::from_size_align(10_240, 16).unwrap();
+        let c10k = class::class_for(l10k).unwrap();
+        assert_eq!(class::span_slots(c10k), 3);
+        let cap3 = class::capacity_for_span(c10k, 3); // 4
+        let cap4 = class::capacity_for_span(c10k, 4); // 6
+        // 2x3 + 13x4 = 58 slots of l10k + 2 single-slot fillers = 60/63 slots used (3 left).
+        let mut live10k = Vec::new();
+        for _ in 0..(2 * cap3 + 13 * cap4) {
+            live10k.push(heap.allocate(l10k).unwrap().cast::<u8>());
+        }
+        let f1 = heap
+            .allocate(Layout::new::<[u8; 4096]>())
+            .unwrap()
+            .cast::<u8>();
+        let f2 = heap
+            .allocate(Layout::new::<[u8; 2048]>())
+            .unwrap()
+            .cast::<u8>();
+        assert_eq!(heap.stats().segments, 1);
+        let extra = heap.allocate(l10k).unwrap().cast::<u8>();
+        assert_eq!(
+            heap.stats().segments,
+            1,
+            "base_k=3 class must claim the 3-slot hole instead of mapping a 2nd segment"
+        );
+        // SAFETY: live blocks of `heap`.
+        unsafe {
+            let p_extra = segment::page_of(segment::segment_of(extra.as_ptr()), extra.as_ptr());
+            assert_eq!((*p_extra).span, 3);
+            heap.deallocate(extra, l10k);
+            heap.deallocate(f1, Layout::new::<[u8; 4096]>());
+            heap.deallocate(f2, Layout::new::<[u8; 2048]>());
+            for b in live10k {
+                heap.deallocate(b, l10k);
+            }
+        }
+        assert_eq!(heap.stats().allocated_bytes, 0);
     }
 
     #[test]
-    fn t2_full_bit_state_machine_and_group_carrier_edge_cases() {
+    fn t2_waking_hysteresis_and_group_carrier_edge_cases() {
         let heap = LocalHeap::new();
         let classes = if cfg!(miri) {
             &[0usize, 31, 47, 48][..]
@@ -3325,23 +3516,32 @@ mod tests {
         for &c in classes {
             let bs = class::size_of(c);
             let cap = class::capacity(c);
+            let w = (cap / 4).clamp(1, 32);
             let l = Layout::from_size_align(bs, 16).unwrap();
-            // Fill page 1 completely + 1 block of page 2 so page 1 is unlinked (FULL_BIT set).
+            // Fill page 1 completely + 1 block of page 2 so page 1 sleeps full.
             let mut p1: Vec<NonNull<u8>> =
                 (0..cap).map(|_| heap.allocate(l).unwrap().cast()).collect();
             let p2 = heap.allocate(l).unwrap().cast::<u8>();
             // SAFETY: live blocks of `heap`.
             unsafe {
                 let page1 = segment::page_of(segment::segment_of(p1[0].as_ptr()), p1[0].as_ptr());
-                assert!(!(*page1).in_queue(), "full page must have FULL_BIT set");
+                assert!(!(*page1).in_queue(), "full page must sleep unlinked");
+                assert_eq!((*page1).sleep_wake as usize, w);
                 assert_eq!((*page1).used_count() as usize, cap);
 
-                // Free 1 block: transitions full -> back of queue with used == cap - 1.
+                // First w - 1 frees stay asleep on the fast path with exact used_count().
+                for i in 1..w {
+                    heap.deallocate(p1.pop().unwrap(), l);
+                    assert!(!(*page1).in_queue(), "stays asleep before w frees");
+                    assert_eq!((*page1).used_count() as usize, cap - i);
+                }
+                // w-th free wakes the page and links it at the back of the queue.
                 heap.deallocate(p1.pop().unwrap(), l);
-                assert!((*page1).in_queue());
-                assert_eq!((*page1).used_count() as usize, cap - 1);
+                assert!((*page1).in_queue(), "wakes on w-th free");
+                assert_eq!((*page1).sleep_wake, 0);
+                assert_eq!((*page1).used_count() as usize, cap - w);
 
-                // Free remaining blocks of page 1: page 2 is still in queue, so page 1 releases.
+                // Free remaining blocks of page 1 and page 2.
                 for b in p1 {
                     heap.deallocate(b, l);
                 }
@@ -3350,9 +3550,9 @@ mod tests {
             assert_eq!(heap.stats().allocated_bytes, 0);
         }
 
-        // Group message freeing EVERY block of a full page at once (used: FULL_BIT|cap -> FULL_BIT|0).
+        // Group message partial (< w, stays asleep) + waking + full-page drain on a sleeping page.
         let l64 = Layout::new::<[u8; 64]>();
-        let cap64 = class::capacity(class::class_of(64));
+        let cap64 = class::capacity(class::class_of(64)); // 256, w = 32
         let blocks: Vec<*mut u8> = (0..cap64)
             .map(|_| heap.allocate(l64).unwrap().cast::<u8>().as_ptr())
             .collect();
@@ -3361,12 +3561,23 @@ mod tests {
         unsafe {
             let page1 = segment::page_of(segment::segment_of(blocks[0]), blocks[0]);
             assert!(!(*page1).in_queue());
-            for w in blocks.windows(2) {
+            // Sub-threshold group of 10 (< 32) leaves page1 asleep with exact count.
+            for w in blocks[..10].windows(2) {
                 *w[1].cast::<*mut u8>() = w[0];
             }
-            let m = group_msg(*blocks.last().unwrap(), blocks[0], cap64);
-            <MsgLink as crate::remote::Link>::set_next(m, ptr::null_mut());
-            assert!(heap.inner().free_msgs(m, 1).is_null());
+            let m_sub = group_msg(blocks[9], blocks[0], 10);
+            <MsgLink as crate::remote::Link>::set_next(m_sub, ptr::null_mut());
+            assert!(heap.inner().free_msgs(m_sub, 1).is_null());
+            assert!(!(*page1).in_queue());
+            assert_eq!((*page1).used_count() as usize, cap64 - 10);
+
+            // Remaining 246 blocks freed in one group drain sleeping page straight to live == 0.
+            for w in blocks[10..].windows(2) {
+                *w[1].cast::<*mut u8>() = w[0];
+            }
+            let m_rest = group_msg(*blocks.last().unwrap(), blocks[10], cap64 - 10);
+            <MsgLink as crate::remote::Link>::set_next(m_rest, ptr::null_mut());
+            assert!(heap.inner().free_msgs(m_rest, 1).is_null());
             heap.deallocate(keep_p2, l64);
         }
         assert_eq!(heap.stats().allocated_bytes, 0);
@@ -3386,14 +3597,15 @@ mod tests {
         }
         assert_eq!(heap.stats().allocated_bytes, 0);
 
-        // Carrier listing every other block of a full 256-byte page (256 blocks/page -> room = 30, so 1024 B page: 64 blocks -> room = 126).
+        // Carrier listing every other block of a full 1024-byte page (first page = 16 blocks).
+        let heap = LocalHeap::new();
         let l1k = Layout::new::<[u8; 1024]>();
         let cap1k = class::capacity(class::class_of(1024));
         let blocks1k: Vec<*mut u8> = (0..cap1k)
             .map(|_| heap.allocate(l1k).unwrap().cast::<u8>().as_ptr())
             .collect();
         let keep1k = heap.allocate(l1k).unwrap().cast::<u8>(); // unlinks page 1
-        // SAFETY: carrier fits cap1k - 1 entries (63 <= 126).
+        // SAFETY: carrier fits cap1k - 1 entries (15 <= 126).
         unsafe {
             let c = blocks1k[0];
             for (i, &p) in blocks1k[1..].iter().enumerate() {
@@ -3590,7 +3802,13 @@ mod tests {
             assert_eq!(unsafe { libc::mincore(p.cast(), len, v.as_mut_ptr()) }, 0);
             v.iter().filter(|&&b| b & 1 != 0).count()
         }
-        let (heap, blocks, seg, mask) = heap_with_a_free_page();
+        let FreePageFixture {
+            heap,
+            blocks,
+            seg,
+            mask,
+            ..
+        } = heap_with_a_free_page();
         let first = mask.trailing_zeros() as usize;
         let n = mask.count_ones() as usize;
         // SAFETY: slots of the live segment.
@@ -3604,9 +3822,7 @@ mod tests {
             (0, 0, 0),
             "an explicit trim is not a purge epoch"
         );
-        let per_page = class::capacity(class::class_for(L).unwrap());
-        for (i, b) in blocks.into_iter().enumerate() {
-            let tag = if i < per_page { i } else { i + per_page } as u8;
+        for (b, tag) in blocks {
             // SAFETY: a live block of 1 KiB.
             let s = unsafe { core::slice::from_raw_parts(b.as_ptr(), L.size()) };
             assert!(

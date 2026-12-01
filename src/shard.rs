@@ -220,23 +220,15 @@ impl BatchCache {
         (x ^ (x >> 7)) & (BATCH_SLOTS - 1)
     }
 
-    /// Adds message `m` (of a `bytes`-byte block) for `dest`; flushes the slot
-    /// (or all slots if over the global budget) when full, returning whether a
-    /// flush happened (so the caller can check its own inbox).
+    /// Appends message `m` (of a `bytes`-byte block) to already-selected slot
+    /// `i` (whose `dest` already matches `m`'s destination) and returns `0` if
+    /// no flush is needed, `1` if slot `i` hit `SLOT_FLUSH_UNITS`, or `2` if
+    /// total buffered units exceeded `BATCH_BUDGET_UNITS`.
     ///
     /// # Safety
-    /// `m` is a live message for a block of `dest`, owned by the caller.
-    unsafe fn add(&mut self, dest: *mut Record, m: Msg, bytes: usize) -> bool {
-        let i = Self::slot_index(dest);
-        let cur_dest = self.slots[i].dest;
-        if cur_dest != dest {
-            if !cur_dest.is_null() {
-                // SAFETY: the colliding slot's messages are this thread's to send.
-                unsafe { self.flush_slot(i) };
-            }
-            self.slots[i].dest = dest;
-            self.occupied[i >> 6] |= 1u64 << (i & 63);
-        }
+    /// `m` is a live message for a block of `self.slots[i].dest`, owned by the caller.
+    #[inline(always)]
+    unsafe fn append_to_slot(&mut self, i: usize, m: Msg, bytes: usize) -> u8 {
         let s = &mut self.slots[i];
         // SAFETY: caller's contract; a small message is its block, whose first
         // word is free.
@@ -269,22 +261,53 @@ impl BatchCache {
         s.units = next_u;
         self.units += (next_u - prev_u) as usize;
         if next_u >= SLOT_FLUSH_UNITS {
-            // SAFETY: this thread owns slot `i`.
-            unsafe { self.flush_slot(i) };
-            return true;
+            1
+        } else if self.units > BATCH_BUDGET_UNITS {
+            2
+        } else {
+            0
         }
-        if self.units > BATCH_BUDGET_UNITS {
-            // SAFETY: this thread owns all slots.
-            unsafe { self.flush_all() };
-            return true;
+    }
+
+    /// Adds message `m` (of a `bytes`-byte block) for `dest`; flushes the slot
+    /// (or all slots if over the global budget) when full, returning whether a
+    /// flush happened (so the caller can check its own inbox).
+    ///
+    /// # Safety
+    /// `m` is a live message for a block of `dest`, owned by the caller.
+    unsafe fn add(&mut self, dest: *mut Record, m: Msg, bytes: usize) -> bool {
+        let i = Self::slot_index(dest);
+        let cur_dest = self.slots[i].dest;
+        if cur_dest != dest {
+            if !cur_dest.is_null() {
+                // SAFETY: the colliding slot's messages are this thread's to send.
+                unsafe { self.flush_slot(i) };
+            }
+            self.slots[i].dest = dest;
+            self.occupied[i >> 6] |= 1u64 << (i & 63);
         }
-        false
+        // SAFETY: caller's contract; slot `i` now targets `dest`.
+        match unsafe { self.append_to_slot(i, m, bytes) } {
+            1 => {
+                // SAFETY: this thread owns slot `i`.
+                unsafe { self.flush_slot(i) };
+                true
+            }
+            2 => {
+                // SAFETY: this thread owns all slots.
+                unsafe { self.flush_all() };
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Sends slot `i`'s batch to its destination and frees the slot.
     ///
     /// # Safety
     /// The slot's messages are owned by this thread.
+    #[cold]
+    #[inline(never)]
     unsafe fn flush_slot(&mut self, i: usize) {
         // SAFETY: caller's contract.
         unsafe {
@@ -309,6 +332,8 @@ impl BatchCache {
     ///
     /// # Safety
     /// As `flush_slot`.
+    #[cold]
+    #[inline(never)]
     unsafe fn flush_all(&mut self) {
         for word in 0..self.occupied.len() {
             let mut m = self.occupied[word];
@@ -599,15 +624,15 @@ unsafe fn has_mail(r: *mut Record) -> bool {
     unsafe { !(*r).remainder.get().is_null() || (*r).remote.has_mail() }
 }
 
-/// A block of another heap was freed on this thread: batch it for its owner.
+/// Cold path for `remote_free`: null owner (misuse), torn-down thread, or
+/// first-use empty thread initialization.
 #[cold]
 #[inline(never)]
-extern "C" fn remote_free(owner: *mut (), m: Msg, bytes: usize) {
+extern "C" fn remote_free_slow(owner: *mut (), m: Msg, bytes: usize, cur: *mut Record) {
     if owner.is_null() {
         heap::foreign_free(); // a `LocalHeap` block: misuse
     }
     let dest = owner.cast::<Record>();
-    let cur = CURRENT.with(Cell::get);
     if cur == torn() {
         // After this thread's record was parked: no batch cache, send it alone.
         // SAFETY: `m` is owned here; records are never freed.
@@ -619,13 +644,84 @@ extern "C" fn remote_free(owner: *mut (), m: Msg, bytes: usize) {
         }
         return;
     }
-    let r = if cur == empty() { init_current() } else { cur };
-    // SAFETY: the current thread's record; `owner` is a record (stamps are
-    // record addresses), and records are never freed.
+    let r = init_current();
+    // SAFETY: newly initialized current thread record; `dest` is a live record.
     unsafe {
         let batch = &mut *(*r).batch.get();
-        if batch.add(owner.cast(), m, bytes) && has_mail(r) {
+        if batch.add(dest, m, bytes) && has_mail(r) {
             drain(r, DRAIN_LIMIT);
+        }
+    }
+}
+
+/// Cold path for `remote_free` on a batch-cache hash collision.
+#[cold]
+#[inline(never)]
+unsafe extern "C" fn remote_free_collide(r: *mut Record, dest: *mut Record, m: Msg, bytes: usize) {
+    // SAFETY: `r` is the current thread's record; `dest` is a live record.
+    unsafe {
+        let batch = &mut *(*r).batch.get();
+        if batch.add(dest, m, bytes) && has_mail(r) {
+            drain(r, DRAIN_LIMIT);
+        }
+    }
+}
+
+/// Cold path for `remote_free` when slot `i` reaches `SLOT_FLUSH_UNITS`.
+#[cold]
+#[inline(never)]
+unsafe extern "C" fn remote_free_flush_slot(r: *mut Record, i: usize) {
+    // SAFETY: `r` is the current thread's record; slot `i` belongs to it.
+    unsafe {
+        (*(*r).batch.get()).flush_slot(i);
+        if has_mail(r) {
+            drain(r, DRAIN_LIMIT);
+        }
+    }
+}
+
+/// Cold path for `remote_free` when total buffered units exceed `BATCH_BUDGET_UNITS`.
+#[cold]
+#[inline(never)]
+unsafe extern "C" fn remote_free_flush_all(r: *mut Record) {
+    // SAFETY: `r` is the current thread's record.
+    unsafe {
+        (*(*r).batch.get()).flush_all();
+        if has_mail(r) {
+            drain(r, DRAIN_LIMIT);
+        }
+    }
+}
+
+/// A block of another heap was freed on this thread: batch it for its owner.
+/// All non-leaf transitions (init, torn-thread send, hash collision, flush/drain)
+/// tail-call cold `extern "C"` helpers so the steady-state slot-hit path stays
+/// a leaf function with minimal register spills.
+#[cold]
+#[inline(never)]
+extern "C" fn remote_free(owner: *mut (), m: Msg, bytes: usize) {
+    let cur = CURRENT.with(Cell::get);
+    if owner.is_null() || cur == empty() || cur == torn() {
+        return remote_free_slow(owner, m, bytes, cur);
+    }
+    let dest = owner.cast::<Record>();
+    // SAFETY: `cur` is the current thread's initialized record; `dest` is a
+    // live record (records are never freed).
+    unsafe {
+        let batch = &mut *(*cur).batch.get();
+        let i = BatchCache::slot_index(dest);
+        let cur_dest = batch.slots[i].dest;
+        if cur_dest != dest {
+            if !cur_dest.is_null() {
+                return remote_free_collide(cur, dest, m, bytes);
+            }
+            batch.slots[i].dest = dest;
+            batch.occupied[i >> 6] |= 1u64 << (i & 63);
+        }
+        match batch.append_to_slot(i, m, bytes) {
+            1 => remote_free_flush_slot(cur, i),
+            2 => remote_free_flush_all(cur),
+            _ => {}
         }
     }
 }
@@ -836,7 +932,12 @@ fn new_record() -> *mut Record {
     let mut inner = Inner::new(HugePages::Auto);
     inner.owner = r.cast(); // the heap's own address: `inner` is the first field
     inner.mail = Some(record_mail);
-    inner.no_small_huge = true;
+    static RECORD_COUNT: AtomicUsize = AtomicUsize::new(0);
+    // First two thread records (main + single worker) use `Huge` from Segment #0
+    // to avoid 4 KiB L1 dTLB misses on single-threaded working sets (`alloc-test1`),
+    // while 3rd+ threads keep Segment #0 `NoHuge` so many-thread lean workloads
+    // (`glibc-thread`) don't fault a 2 MiB THP per thread.
+    inner.no_small_huge = RECORD_COUNT.fetch_add(1, Relaxed) >= 2;
     // SAFETY: `r` sits in a fresh zeroed mapping; `BatchCache::new()` is all-zero
     // (raw pointers, integers, and zero masks), so leaving `(*r).batch` untouched
     // is equivalent to writing `BatchCache::new()` without faulting its 2 pages.
