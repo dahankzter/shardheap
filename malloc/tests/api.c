@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 
 #define CHECK(c)                                                         \
     do {                                                                 \
@@ -90,6 +91,64 @@ int main(void) {
     free(ma);
     free(va);
     free(pa);
+
+    // errno preserved across successful malloc, free, posix_memalign, and trim
+    errno = ENOENT;
+    void *ep = malloc(3 << 20);
+    CHECK(ep != NULL && errno == ENOENT);
+    free(ep);
+    CHECK(errno == ENOENT);
+    void *ep2 = NULL;
+    CHECK(posix_memalign(&ep2, 4096, 100) == 0 && ep2 != NULL && errno == ENOENT);
+    free(ep2);
+    CHECK(errno == ENOENT);
+    void *ep3 = NULL;
+    CHECK(posix_memalign(&ep3, 64, (size_t)1 << 62) == ENOMEM && errno == ENOENT);
+
+    // malloc_usable_size >= n after global-cache reuse (large > 2 MiB)
+    void *big1 = malloc(5 << 20);
+    CHECK(big1 != NULL && malloc_usable_size(big1) >= (5 << 20));
+    free(big1);
+    void *big2 = malloc(3 << 20);
+    CHECK(big2 != NULL && malloc_usable_size(big2) >= (3 << 20));
+    free(big2);
+
+    // calloc virgin & reused zeroing across small, medium, and large
+    size_t csizes[] = {7, 64, 4096, 15000, 300000, 3 << 20};
+    for (size_t i = 0; i < sizeof(csizes) / sizeof(csizes[0]); i++) {
+        size_t sz = csizes[i];
+        unsigned char *dirty = malloc(sz);
+        CHECK(dirty != NULL);
+        memset(dirty, 0xCC, sz);
+        free(dirty);
+        unsigned char *z = calloc(1, sz);
+        CHECK(z != NULL);
+        CHECK(z[0] == 0 && z[sz / 2] == 0 && z[sz - 1] == 0);
+        if (sz <= 16384) {
+            for (size_t j = 0; j < sz; j++) CHECK(z[j] == 0);
+        }
+        free(z);
+    }
+
+    // H1 regression: mlock'd memory where madvise(MADV_DONTNEED) fails must still
+    // be zeroed by calloc after free + malloc_trim(0).
+    {
+        const size_t msz = 200000;
+        unsigned char *ml = malloc(msz);
+        CHECK(ml != NULL);
+        memset(ml, 0xAB, msz);
+        if (mlock(ml, msz) == 0) {
+            free(ml);
+            malloc_trim(0);
+            unsigned char *z = calloc(1, msz);
+            CHECK(z != NULL);
+            for (size_t j = 0; j < msz; j++) CHECK(z[j] == 0);
+            munlock(ml, msz);
+            free(z);
+        } else {
+            free(ml);
+        }
+    }
 
     // usable size, reallocarray overflow
     void *u = malloc(100);

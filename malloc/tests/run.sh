@@ -4,7 +4,7 @@
 # first error.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-RUSTFLAGS='-Z tls-model=initial-exec' CARGO_TARGET_DIR=target-malloc \
+RUSTFLAGS='-Z tls-model=initial-exec -C link-arg=-Wl,-Bsymbolic' CARGO_TARGET_DIR=target-malloc \
     cargo +nightly build --release -p shardheap-malloc
 LIB=$PWD/target-malloc/release/libshardheap_malloc.so
 OUT=$(mktemp -d)
@@ -14,7 +14,7 @@ trap 'rm -rf "$OUT"' EXIT
 # function of shardheap or of this library calls it (std's own do, off the
 # allocation paths).
 n=$(objdump -d --no-show-raw-insn "$LIB" | awk '
-    /^[0-9a-f]+ </ { f = ($0 ~ /9shardheap|16shardheap_malloc|<(malloc|free|calloc|realloc)>/) }
+    /^[0-9a-f]+ </ { f = ($0 ~ /9shardheap|16shardheap_malloc|<(malloc|free|calloc|realloc|_Znwm|_Znam|_ZdlPv|_ZdaPv|_ZdlPvm|_ZdaPvm)>/) }
     f && /call.*__tls_get_addr/ { n++ }
     END { print n + 0 }')
 if [ "$n" != 0 ]; then echo "shardheap code calls __tls_get_addr ($n times)"; exit 1; fi

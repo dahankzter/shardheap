@@ -56,16 +56,22 @@ impl Record {
     }
 }
 
-/// Destinations a thread batches remote frees for at once.
-const BATCH_SLOTS: usize = 8;
-/// Bytes a thread holds in remote-free batches before it sends them all.
-const BATCH_BUDGET: usize = 16 << 10;
-/// Blocks of at least this many bytes travel listed in a carrier block
-/// (`heap::carrier_msg`); smaller ones in group messages.
+/// Direct-mapped destinations a thread batches remote frees for at once.
+const BATCH_SLOTS: usize = 128;
+/// Per-slot byte budget (in 16-byte units: 128 KiB) before flushing that slot.
+const SLOT_FLUSH_UNITS: u16 = ((128usize << 10) >> 4) as u16;
+/// Total remote-free budget across all slots (in 16-byte units: 512 KiB).
+const BATCH_BUDGET_UNITS: usize = (512usize << 10) >> 4;
+
+const _: () = assert!(SLOT_FLUSH_UNITS == 8192);
+const _: () = assert!(BATCH_BUDGET_UNITS == 32768);
+/// Blocks of at least this many bytes (up to `MAX_SMALL`) travel listed in a
+/// carrier block (`heap::carrier_msg`); smaller ones in group messages.
 const CARRIER_MIN: usize = 256;
 /// Messages a slow-path drain frees at most; the rest waits for the next one.
 const DRAIN_LIMIT: usize = 256;
 
+#[repr(C, align(64))]
 #[derive(Clone, Copy)]
 struct Slot {
     /// Owner of the batched blocks; null for a free slot.
@@ -73,32 +79,38 @@ struct Slot {
     /// Messages ready to send, newest first.
     head: Msg,
     tail: Msg,
-    /// Last use, for least-recently-used eviction.
-    used: u64,
     /// The open group: small blocks of one page (`group_key`), chained from
     /// `first` to `last`, `count` of them (0: none open).
     first: *mut u8,
     last: *mut u8,
-    key: usize,
-    count: usize,
-    /// The open carrier (null: none) and how many blocks it lists, of `room`.
+    /// The open carrier (null: none).
     carrier: *mut u8,
-    listed: usize,
-    room: usize,
+    /// `group_key` of the open group.
+    key: usize,
+    /// Blocks in the open group (<= 4096).
+    count: u16,
+    /// Entries written into the open carrier.
+    listed: u16,
+    /// Capacity of the open carrier.
+    room: u16,
+    /// Buffered size of this slot in 16-byte units (saturating).
+    units: u16,
 }
+
+const _: () = assert!(size_of::<Slot>() == 64);
 
 const NO_SLOT: Slot = Slot {
     dest: ptr::null_mut(),
     head: ptr::null_mut(),
     tail: ptr::null_mut(),
-    used: 0,
     first: ptr::null_mut(),
     last: ptr::null_mut(),
+    carrier: ptr::null_mut(),
     key: 0,
     count: 0,
-    carrier: ptr::null_mut(),
     listed: 0,
     room: 0,
+    units: 0,
 };
 
 impl Slot {
@@ -122,7 +134,7 @@ impl Slot {
     unsafe fn close(&mut self) {
         if self.count != 0 {
             // SAFETY: caller's contract; the chain is well formed by `add`.
-            unsafe { self.push(heap::group_msg(self.first, self.last, self.count)) };
+            unsafe { self.push(heap::group_msg(self.first, self.last, self.count as usize)) };
             self.count = 0;
         }
     }
@@ -133,8 +145,14 @@ impl Slot {
     /// The carrier and the blocks it lists are owned by the caller.
     unsafe fn close_carrier(&mut self) {
         if !self.carrier.is_null() {
-            // SAFETY: caller's contract; `listed` entries are written.
-            unsafe { self.push(heap::carrier_msg(self.carrier, self.listed)) };
+            let m = if self.listed == 0 {
+                self.carrier
+            } else {
+                // SAFETY: caller's contract; `listed` entries are written.
+                unsafe { heap::carrier_msg(self.carrier, self.listed as usize) }
+            };
+            // SAFETY: caller's contract.
+            unsafe { self.push(m) };
             self.carrier = ptr::null_mut();
         }
     }
@@ -152,11 +170,11 @@ impl Slot {
             if self.carrier.is_null() {
                 self.carrier = m;
                 self.listed = 0;
-                self.room = heap::carrier_capacity(bytes);
+                self.room = heap::carrier_capacity(bytes).min(u16::MAX as usize) as u16;
                 // Written now, not when the carrier is sent (see `add`).
                 *m.cast::<*mut u8>() = ptr::null_mut();
             } else {
-                *heap::carrier_slot(self.carrier, self.listed) = m;
+                *heap::carrier_slot(self.carrier, self.listed as usize) = m;
                 self.listed += 1;
                 if self.listed == self.room {
                     self.close_carrier();
@@ -166,51 +184,66 @@ impl Slot {
     }
 }
 
-/// A thread's outgoing remote frees: one batch per destination heap, sent as a
-/// whole with one compare-and-swap. Consecutive frees of one page's small
-/// blocks form one group message, which the owner frees in one splice; bigger
-/// blocks travel listed in a carrier, so the sender writes one block per
-/// carrier instead of a link in each.
+/// A thread's outgoing remote frees: direct-mapped 128-slot hash table keyed by
+/// destination heap, with a 128-bit mask of occupied slots so `flush_all` touches
+/// only live destinations. Consecutive frees of one page's small blocks form
+/// one group message (spliced in O(1)); bigger small blocks travel listed in a
+/// carrier so the sender writes one block per carrier instead of each.
 struct BatchCache {
     slots: [Slot; BATCH_SLOTS],
-    /// Bytes held across all slots.
-    bytes: usize,
-    clock: u64,
+    /// Bit `i` set (`occupied[i >> 6] & (1 << (i & 63))`): `slots[i]` has a live destination.
+    occupied: [u64; BATCH_SLOTS / 64],
+    /// Total buffered size across all slots, in 16-byte units.
+    units: usize,
 }
 
 impl BatchCache {
     const fn new() -> BatchCache {
         BatchCache {
             slots: [NO_SLOT; BATCH_SLOTS],
-            bytes: 0,
-            clock: 0,
+            occupied: [0; BATCH_SLOTS / 64],
+            units: 0,
         }
     }
 
-    /// Adds message `m` (of a `bytes`-byte block) for `dest`; returns whether
-    /// the cache is over its budget now.
+    #[inline(always)]
+    fn has_occupied(&self) -> bool {
+        (self.occupied[0] | self.occupied[1]) != 0
+    }
+
+    #[inline(always)]
+    fn slot_index(dest: *mut Record) -> usize {
+        // Records are PAGE-aligned mappings of `RECORD_MAP_SIZE` (16 KiB) bytes,
+        // so distinct records are at least 16 KiB apart; shifting right by 14
+        // maps contiguous mappings cleanly across the 128 slots.
+        let x = dest.addr() >> 14;
+        (x ^ (x >> 7)) & (BATCH_SLOTS - 1)
+    }
+
+    /// Adds message `m` (of a `bytes`-byte block) for `dest`; flushes the slot
+    /// (or all slots if over the global budget) when full, returning whether a
+    /// flush happened (so the caller can check its own inbox).
     ///
     /// # Safety
     /// `m` is a live message for a block of `dest`, owned by the caller.
     unsafe fn add(&mut self, dest: *mut Record, m: Msg, bytes: usize) -> bool {
-        self.clock += 1;
-        let i = match self.slots.iter().position(|s| s.dest == dest) {
-            Some(i) => i,
-            None => {
-                let i = (0..BATCH_SLOTS)
-                    .min_by_key(|&i| (!self.slots[i].dest.is_null(), self.slots[i].used))
-                    .expect("slots");
-                // SAFETY: the evicted slot's messages are this thread's to send.
+        let i = Self::slot_index(dest);
+        let cur_dest = self.slots[i].dest;
+        if cur_dest != dest {
+            if !cur_dest.is_null() {
+                // SAFETY: the colliding slot's messages are this thread's to send.
                 unsafe { self.flush_slot(i) };
-                self.slots[i].dest = dest;
-                i
             }
-        };
+            self.slots[i].dest = dest;
+            self.occupied[i >> 6] |= 1u64 << (i & 63);
+        }
         let s = &mut self.slots[i];
         // SAFETY: caller's contract; a small message is its block, whose first
         // word is free.
         unsafe {
             match heap::group_key(m) {
+                // Medium spans (> MAX_SMALL) travel directly without entering a carrier or group.
+                Some(_) if bytes > crate::class::MAX_SMALL => s.push(m),
                 Some(_) if bytes >= CARRIER_MIN => s.carry(m, bytes),
                 Some(k) if s.count != 0 && s.key == k => {
                     // Appended: the owner reuses the blocks in the order
@@ -230,9 +263,22 @@ impl BatchCache {
                 None => s.push(m),
             }
         }
-        s.used = self.clock;
-        self.bytes += bytes;
-        self.bytes > BATCH_BUDGET
+        let add_u = ((bytes + 15) >> 4).min(u16::MAX as usize) as u16;
+        let prev_u = s.units;
+        let next_u = prev_u.saturating_add(add_u);
+        s.units = next_u;
+        self.units += (next_u - prev_u) as usize;
+        if next_u >= SLOT_FLUSH_UNITS {
+            // SAFETY: this thread owns slot `i`.
+            unsafe { self.flush_slot(i) };
+            return true;
+        }
+        if self.units > BATCH_BUDGET_UNITS {
+            // SAFETY: this thread owns all slots.
+            unsafe { self.flush_all() };
+            return true;
+        }
+        false
     }
 
     /// Sends slot `i`'s batch to its destination and frees the slot.
@@ -246,6 +292,9 @@ impl BatchCache {
             self.slots[i].close_carrier();
         }
         let s = self.slots[i];
+        self.units = self.units.saturating_sub(s.units as usize);
+        self.occupied[i >> 6] &= !(1u64 << (i & 63));
+        self.slots[i] = NO_SLOT;
         if !s.head.is_null() {
             // SAFETY: records are never freed; the batch is a well-formed list.
             let parked =
@@ -254,26 +303,32 @@ impl BatchCache {
                 drain_parked(s.dest);
             }
         }
-        self.slots[i] = NO_SLOT;
     }
 
-    /// Sends every batch.
+    /// Sends every occupied batch.
     ///
     /// # Safety
     /// As `flush_slot`.
     unsafe fn flush_all(&mut self) {
-        for i in 0..BATCH_SLOTS {
-            // SAFETY: caller's contract.
-            unsafe { self.flush_slot(i) };
+        for word in 0..self.occupied.len() {
+            let mut m = self.occupied[word];
+            let base = word * 64;
+            while m != 0 {
+                let i = base + m.trailing_zeros() as usize;
+                m &= m - 1;
+                // SAFETY: caller's contract.
+                unsafe { self.flush_slot(i) };
+            }
         }
-        self.bytes = 0;
+        self.occupied = [0; BATCH_SLOTS / 64];
+        self.units = 0;
     }
 }
 
 /// Parked heaps that keep memory once empty: a thread that adopts one reuses
 /// its segment instead of mapping and faulting in a fresh one. Each holds at
-/// most one empty segment; beyond this many, an emptied parked heap gives all
-/// its memory back.
+/// most one empty segment; beyond this many, an emptied parked heap gives its
+/// segments back to the global cache (or OS under Loom/Miri).
 const WARM_HEAPS: usize = 8;
 
 /// Parked records with `warm` set. Changed under the pool lock only.
@@ -285,8 +340,8 @@ fn warm(r: *mut Record) -> bool {
     unsafe { (*r).warm.get() }
 }
 
-/// Uncounts `r` as warm: it was adopted, or holds blocks again. Under the pool
-/// lock.
+/// Uncounts `r` as warm: it was adopted, detached, or holds blocks again.
+/// Under the pool lock.
 fn unwarm(r: *mut Record) {
     if warm(r) {
         // SAFETY: as `warm`.
@@ -295,46 +350,147 @@ fn unwarm(r: *mut Record) {
     }
 }
 
-/// Settles what the parked record `r` keeps, under the pool lock: emptied, it
-/// stays warm while fewer than `WARM_HEAPS` are, else gives all its memory
-/// back. With live blocks it keeps its memory as it is: trimming it at exit
-/// purged pages the blocks still freed into would fault in again (the next
-/// thread to adopt it reuses them).
+/// Releases an empty segment detached under `POOL.lock()` after dropping the lock.
 ///
 /// # Safety
-/// `r` is parked and the caller holds the pool lock.
-unsafe fn settle(r: *mut Record) {
-    // SAFETY: caller's contract: a parked record is touched only under the lock.
+/// `base` is an unmarked, unused `SEGMENT_SIZE`-aligned mapping (either carved
+/// from shared arena `arena_idx` at chunk `arena_first`, or a direct OS mapping
+/// when `arena_idx == NO_ARENA`).
+unsafe fn push_detached_segment(base: NonNull<u8>, arena_idx: u16, arena_first: u8) {
+    #[cfg(not(loom))]
+    if arena_idx != crate::segment::NO_ARENA {
+        crate::cache::free_chunks(arena_idx, arena_first, 1);
+        return;
+    }
+    #[cfg(loom)]
+    let _ = (arena_idx, arena_first);
+    // SAFETY: direct OS segment mapping, caller's contract.
+    unsafe {
+        os::unmap(
+            base,
+            crate::segment::SEGMENT_SIZE,
+            crate::segment::SEGMENT_SIZE,
+        )
+    };
+}
+
+/// Updates `r`'s warm state under `POOL.lock()` with zero syscalls and zero
+/// nested locks. If `r` is empty and the `WARM_HEAPS` cap was reached while
+/// unlocked, detaches its single remaining empty segment for the caller to
+/// release after dropping `POOL.lock()`.
+///
+/// # Safety
+/// `r` is parked, caches were already released unlocked (at most 1 empty segment
+/// remains), and the caller holds `POOL.lock()`.
+unsafe fn settle_locked_no_syscalls(r: *mut Record) -> Option<(NonNull<u8>, u16, u8)> {
+    // SAFETY: caller's contract: a parked record is touched only under the pool lock.
     unsafe {
         let h = &mut *(*r).inner.get();
-        if h.stats.allocated_bytes != 0 {
+        if h.has_live_blocks() {
             unwarm(r);
-        } else if !warm(r) {
+            return None;
+        }
+        if !warm(r) {
             if WARM.load(Relaxed) < WARM_HEAPS {
-                h.keep_warm();
                 (*r).warm.set(true);
                 WARM.fetch_add(1, Relaxed);
             } else {
-                h.trim();
+                return h.detach_one_empty_segment();
+            }
+        }
+        None
+    }
+}
+
+/// Releases non-essential caches on `r` completely unlocked (while exclusively
+/// owned by the current thread, either during exit or while detached from `POOL`).
+/// Keeps at most 1 empty segment when empty and under the `WARM_HEAPS` cap;
+/// releases all empty segments (and `large_cache` / kept pages) even when live
+/// blocks remain so exiting threads never trap memory in parked records.
+///
+/// # Safety
+/// `r` is exclusively owned by this thread (`ACTIVE`, not in `POOL`).
+unsafe fn release_caches_unlocked(r: *mut Record) {
+    // SAFETY: caller's contract.
+    unsafe {
+        let h = &mut *(*r).inner.get();
+        h.release_kept_pages(0);
+        h.release_idle_reap_page();
+        h.evict_large_cache(0);
+        let keep = if !h.has_live_blocks() && WARM.load(Relaxed) < WARM_HEAPS {
+            1
+        } else {
+            0
+        };
+        h.release_empty_segments(keep);
+    }
+}
+
+/// Parks `r` and drains any racing mail without ever holding `POOL.lock()`
+/// across `drain_all`, `madvise`, `munmap`, or `cache.rs`.
+///
+/// # Safety
+/// `r` is exclusively owned by this thread (`ACTIVE`, not in `POOL`).
+unsafe fn park_and_drain_unlocked(r: *mut Record) {
+    // SAFETY: caller's contract; `POOL.lock()` only guards the pool list,
+    // `state` transitions, and `warm` accounting.
+    unsafe {
+        loop {
+            drain_all(r);
+            release_caches_unlocked(r);
+            let detached;
+            let retry;
+            {
+                let mut g = POOL.lock();
+                // SeqCst store PARKED, then SeqCst inbox swap: a sender pushing
+                // before `park` is observed and taken here (zero frees/syscalls
+                // under lock); a sender pushing after `park` observes `PARKED`
+                // and calls `drain_parked`.
+                g.park(remote_of(r));
+                let mail = StackTransport::receive(&(*r).remote);
+                if !mail.is_null() {
+                    debug_assert!((*r).remainder.get().is_null());
+                    (*r).remainder.set(mail);
+                    let popped = g.pop_where(|rm| rm == remote_of(r)).is_some();
+                    debug_assert!(popped);
+                    detached = None;
+                    retry = true;
+                } else {
+                    detached = settle_locked_no_syscalls(r);
+                    retry = false;
+                }
+            }
+            if let Some((base, arena_idx, arena_first)) = detached {
+                push_detached_segment(base, arena_idx, arena_first);
+            }
+            if !retry {
+                return;
             }
         }
     }
 }
 
-/// A batch reached a parked heap: free it as the heap's owner, under the pool
-/// lock, if the heap is still parked (else its adopter drains it). A parked heap
-/// left with nothing allocated is settled (`settle`).
+/// A batch reached a parked heap: detach it under a brief `POOL.lock()`, drain
+/// and release caches completely unlocked, then re-park via the SeqCst handshake.
+/// Zero syscalls or message-draining ever happen while holding `POOL.lock()`.
 fn drain_parked(dest: *mut Record) {
-    let g = POOL.lock();
-    if g.contains(remote_of(dest)) {
-        // SAFETY: a parked record is touched only under the pool lock.
-        unsafe {
-            drain_all(dest);
-            (*(*dest).inner.get()).maintain();
-            settle(dest);
+    let detached = {
+        let mut g = POOL.lock();
+        let got = g.pop_where(|rm| rm == remote_of(dest)).is_some();
+        if got {
+            unwarm(dest);
         }
+        got
+    };
+    if !detached {
+        // Either adopted (its new active owner will drain it) or already
+        // detached by another drainer whose `drain_all` / SeqCst re-check sees
+        // our batch.
+        return;
     }
-    drop(g);
+    // SAFETY: `dest` was popped from `POOL` (`state == ACTIVE`) so this thread
+    // has exclusive access until `park_and_drain_unlocked` re-parks it.
+    unsafe { park_and_drain_unlocked(dest) };
 }
 
 /// Frees up to `limit` messages sent to `r`: the remainder of the last drain
@@ -371,6 +527,8 @@ unsafe fn drain_into(r: *mut Record, h: &mut Inner, limit: usize) -> bool {
 #[cold]
 #[inline(never)]
 fn torn_allocate(layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+    // Register fork handlers outside `POOL.lock()` to avoid `POOL -> atfork_lock` inversion.
+    fork_handlers();
     let mut g = POOL.lock();
     let r = match g.first() {
         Some(rm) => record_of(rm),
@@ -381,11 +539,23 @@ fn torn_allocate(layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
             r
         }
     };
-    // SAFETY: a parked record is touched only under the pool lock, held here.
-    let b = unsafe { (*(*r).inner.get()).alloc(layout) };
+    // SAFETY: a parked record is touched only under the pool lock, held here;
+    // parked records always flushed their batch cache before parking, so
+    // `record_mail` can never call `drain_parked` and re-enter `POOL.lock()`.
+    let b = unsafe {
+        debug_assert!(
+            !(*(*r).batch.get()).has_occupied(),
+            "parked record must have an empty BatchCache"
+        );
+        (*(*r).inner.get()).alloc(layout)
+    };
     // SAFETY: as above.
-    unsafe { settle(r) };
+    let detached = unsafe { settle_locked_no_syscalls(r) };
     drop(g);
+    if let Some((base, arena_idx, arena_first)) = detached {
+        // SAFETY: detached unused segment, outside `POOL.lock()`.
+        unsafe { push_detached_segment(base, arena_idx, arena_first) };
+    }
     b
 }
 
@@ -399,7 +569,7 @@ unsafe fn record_mail(h: &mut Inner) -> bool {
     let r = h.owner.cast::<Record>();
     // SAFETY: caller's contract; owner-only fields of the record.
     unsafe {
-        if (*(*r).batch.get()).bytes != 0 {
+        if (*(*r).batch.get()).has_occupied() {
             (*(*r).batch.get()).flush_all();
         }
         has_mail(r) && drain_into(r, h, DRAIN_LIMIT)
@@ -419,10 +589,10 @@ unsafe fn drain_all(r: *mut Record) {
     }
 }
 
-/// Whether `r` has messages waiting (inbox or remainder).
+/// Whether `r` has messages waiting (inbox or remainder, relaxed hint).
 ///
 /// # Safety
-/// `r` is the current thread's record.
+/// `r` is exclusively owned by this thread.
 #[inline]
 unsafe fn has_mail(r: *mut Record) -> bool {
     // SAFETY: caller's contract.
@@ -432,7 +602,7 @@ unsafe fn has_mail(r: *mut Record) -> bool {
 /// A block of another heap was freed on this thread: batch it for its owner.
 #[cold]
 #[inline(never)]
-fn remote_free(owner: *mut (), m: Msg, bytes: usize) {
+extern "C" fn remote_free(owner: *mut (), m: Msg, bytes: usize) {
     if owner.is_null() {
         heap::foreign_free(); // a `LocalHeap` block: misuse
     }
@@ -454,11 +624,8 @@ fn remote_free(owner: *mut (), m: Msg, bytes: usize) {
     // record addresses), and records are never freed.
     unsafe {
         let batch = &mut *(*r).batch.get();
-        if batch.add(owner.cast(), m, bytes) {
-            batch.flush_all();
-            if has_mail(r) {
-                drain(r, DRAIN_LIMIT);
-            }
+        if batch.add(owner.cast(), m, bytes) && has_mail(r) {
+            drain(r, DRAIN_LIMIT);
         }
     }
 }
@@ -515,7 +682,7 @@ fn remote_of(r: *mut Record) -> *mut Remote {
 /// parked records change only under it.
 fn holds_nothing(r: *mut Record) -> bool {
     // SAFETY: records are never freed; caller holds the pool lock.
-    unsafe { (*(*r).inner.get()).stats.allocated_bytes == 0 }
+    unsafe { !(*(*r).inner.get()).has_live_blocks() }
 }
 
 thread_local! {
@@ -541,29 +708,23 @@ impl Drop for ExitGuard {
     }
 }
 
-/// Parks the current thread's record, if it has one: its batches sent, its
-/// inbox drained, then `CURRENT` torn. Runs from `ExitGuard`'s destructor or
-/// from `exit_key`'s, whichever comes first; the second finds nothing to do.
+/// Parks the current thread's record, if it has one: marks `CURRENT` torn first
+/// (blocking re-entry and preventing aliasing once `r` is published to `POOL`),
+/// flushes its batches, drains its inbox and unconditionally releases caches
+/// unlocked, parks it via the SeqCst handshake without holding `POOL.lock()`
+/// across syscalls, then sweeps expired shared arenas.
 fn exit_thread() {
     if let Some(h) = existing() {
-        let r = h.cast::<Record>();
-        // SAFETY: the current thread's record; nothing else references it now.
-        unsafe {
-            // Frees batched for other heaps must not die with the thread.
-            // Before the pool lock: a flush may lock it to drain a parked heap.
-            (*(*r).batch.get()).flush_all();
-            let mut g = POOL.lock();
-            let rest = (*r).remainder.get();
-            (*r).remainder
-                .set((*(*r).inner.get()).free_msgs(rest, usize::MAX));
-            // Parked first, then drained: a sender that pushes after the
-            // drain sees `PARKED` and drains under the lock itself.
-            g.park(remote_of(r));
-            drain_all(r);
-            settle(r);
-            drop(g);
-        }
         CURRENT.with(|c| c.set(torn()));
+        let r = h.cast::<Record>();
+        // SAFETY: the current thread's record; `CURRENT` is already torn so
+        // nothing on this thread can re-enter `r` while it is parked.
+        unsafe {
+            (*(*r).batch.get()).flush_all();
+            park_and_drain_unlocked(r);
+        }
+        #[cfg(not(loom))]
+        crate::cache::maybe_sweep();
     }
 }
 
@@ -613,56 +774,78 @@ mod exit_key {
 }
 
 /// Offset of a record inside its mapping. The first block of every page is
-/// 64 KiB-aligned, and a small class's hottest block sits in the first KiB of
-/// a 4 KiB page; a page-aligned record put its queue heads at the same low 12
-/// address bits, so every store to that block stalled the next load of the
-/// heap (4K aliasing; `lifo_64B` 29 µs against 26.7 at this offset).
+/// 16 KiB-aligned, and a small class's hottest block sits in the first KiB of
+/// a 4 KiB page; a page-aligned record put its direct/queue heads at the same
+/// low 12 address bits, so every store to that block stalled the next load of
+/// the heap (4K aliasing; `lifo_64B` 29 µs against 26.7 at this offset).
 const RECORD_OFFSET: usize = 0x840;
+/// Mapping size for one record (four OS pages = 16 KiB: holds `RECORD_OFFSET` +
+/// `Inner` + `Remote` + 128-slot `BatchCache`).
+const RECORD_MAP_SIZE: usize = 4 * PAGE;
 
 const _: () = assert!(
     RECORD_OFFSET >= 1024
         && RECORD_OFFSET.is_multiple_of(64)
-        && RECORD_OFFSET + size_of::<Record>() <= PAGE
+        && RECORD_OFFSET + size_of::<Record>() <= RECORD_MAP_SIZE
 );
 
-/// Maps, initializes and registers a new record.
-/// Registers the `fork` handlers, once: the pool lock is taken before a fork
-/// and released after it in the parent and the child, so a child forked while
-/// another thread held the lock does not inherit it held forever. In the
-/// child, other threads' records stay active with nobody to drain them: their
-/// memory is leaked.
+/// Registers the `fork` handlers, once: the pool and global cache locks are
+/// taken before a fork and released after it in the parent and the child, so a
+/// child forked while another thread held either lock does not inherit it held
+/// forever. In the child, other threads' records stay active with nobody to
+/// drain them: their memory is leaked.
 fn fork_handlers() {
     #[cfg(all(unix, not(miri)))]
     {
         static DONE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
         unsafe extern "C" fn prepare() {
-            // SAFETY: released by `release` on both sides of the fork.
-            unsafe { POOL.lock_raw() }
+            // SAFETY: released by `release` in reverse order on both sides of the fork.
+            unsafe {
+                POOL.lock_raw();
+                crate::cache::lock_for_fork();
+            }
         }
         unsafe extern "C" fn release() {
             // SAFETY: taken by `prepare` just before the fork.
-            unsafe { POOL.unlock_raw() }
+            unsafe {
+                crate::cache::unlock_for_fork();
+                POOL.unlock_raw();
+            }
         }
-        if !DONE.swap(true, Relaxed) {
+        if !DONE.load(Relaxed) && !DONE.swap(true, Relaxed) {
             // SAFETY: plain function pointers with the expected signature.
             unsafe { libc::pthread_atfork(Some(prepare), Some(release), Some(release)) };
         }
     }
 }
 
+/// Maps, initializes and registers a new record.
+///
+/// Initializes `inner` and `remote` in place on the OS-zeroed mapping, leaving
+/// the 8 KiB all-zero `BatchCache` untouched so threads that never perform
+/// remote frees do not fault or dirty its pages.
 fn new_record() -> *mut Record {
     fork_handlers();
-    // SAFETY: PAGE is a nonzero multiple of itself; PAGE alignment.
-    let Some(base) = (unsafe { os::map_aligned(PAGE, PAGE) }) else {
+    // SAFETY: RECORD_MAP_SIZE is a nonzero multiple of PAGE; PAGE alignment.
+    // `os::map_aligned` returns zero-initialized memory (both on Linux and Miri).
+    let Some(base) = (unsafe { os::map_aligned(RECORD_MAP_SIZE, PAGE) }) else {
         std::alloc::handle_alloc_error(Layout::new::<Record>())
     };
-    // SAFETY: the record fits in the page after `RECORD_OFFSET` (checked above).
+    // SAFETY: the record fits in the mapping after `RECORD_OFFSET` (checked above).
     let r = unsafe { base.as_ptr().add(RECORD_OFFSET) }.cast::<Record>();
     let mut inner = Inner::new(HugePages::Auto);
     inner.owner = r.cast(); // the heap's own address: `inner` is the first field
     inner.mail = Some(record_mail);
-    // SAFETY: inside a fresh mapping, 64-byte aligned, with room for a record.
-    unsafe { r.write(Record::new(inner)) };
+    inner.no_small_huge = true;
+    // SAFETY: `r` sits in a fresh zeroed mapping; `BatchCache::new()` is all-zero
+    // (raw pointers, integers, and zero masks), so leaving `(*r).batch` untouched
+    // is equivalent to writing `BatchCache::new()` without faulting its 2 pages.
+    unsafe {
+        (&raw mut (*r).inner).cast::<Inner>().write(inner);
+        (&raw mut (*r).remote).write(Remote::new());
+        (&raw mut (*r).remainder).write(Cell::new(ptr::null_mut()));
+        (&raw mut (*r).warm).write(Cell::new(false));
+    }
     let mut head = RECORDS.load(Ordering::Relaxed);
     loop {
         // SAFETY: `r` is not yet shared; only this thread writes it.
@@ -790,7 +973,7 @@ impl ShardAlloc {
     /// Byte counters of the current thread's heap (all zero if it has none yet).
     pub fn stats() -> Stats {
         // SAFETY: the current thread's record; nothing else references it now.
-        existing().map_or_else(Stats::default, |h| unsafe { (*h).stats })
+        existing().map_or_else(Stats::default, |h| unsafe { (*h).compute_stats() })
     }
 
     /// Housekeeping for the current thread's heap: sends this thread's batched
@@ -817,9 +1000,10 @@ impl ShardAlloc {
     /// # Safety
     /// `ptr` is a live block from a nonzero-size allocation by `ShardAlloc`, on
     /// any thread.
+    #[inline]
     pub unsafe fn usable_size(ptr: NonNull<u8>) -> usize {
         // SAFETY: caller's contract.
-        unsafe { heap::block_of(ptr.as_ptr()).size }
+        unsafe { heap::block_size(ptr.as_ptr()) }
     }
 
     /// Frees the block at `ptr` without its `Layout`, as C's `free` does: the
@@ -829,34 +1013,96 @@ impl ShardAlloc {
     /// # Safety
     /// `ptr` is a live block from a nonzero-size allocation by `ShardAlloc`, on
     /// any thread, and is not used again.
+    #[inline(always)]
     pub unsafe fn free_unsized(ptr: NonNull<u8>) {
         let this = owner_this();
         // SAFETY: caller's contract; `this` is the empty heap or the current
         // thread's heap, whose owner stamp is its address.
-        unsafe {
-            Inner::dealloc_unsized(this, ptr.as_ptr(), |owner, m, bytes| {
-                remote_free(owner, m, bytes)
-            })
+        unsafe { Inner::dealloc_unsized(this, ptr.as_ptr(), remote_free) }
+    }
+
+    /// Fast direct-table allocation for `size <= 1024`, alignment <= 16 (used
+    /// by `shardheap-malloc` so C `malloc` / C++ `operator new` stay leaf
+    /// functions with zero register spills on the fast path).
+    #[doc(hidden)]
+    #[inline(always)]
+    pub fn _alloc_small_fast(size: usize) -> Option<NonNull<u8>> {
+        // SAFETY: `owner_this()` is the current thread's heap or an empty heap
+        // pointing at `EMPTY_PAGE`; caller guarantees `size <= 1024`.
+        unsafe { Inner::alloc_fast_small_bytes(owner_this(), size) }
+    }
+
+    /// Fast small-class allocation (`size <= MAX_SMALL`, alignment <= 16)
+    /// without constructing a `Layout` (used by `memalign` / `malloc_slow`).
+    #[doc(hidden)]
+    #[inline(always)]
+    pub fn _alloc_bytes_fast(size: usize) -> Option<NonNull<u8>> {
+        // SAFETY: as `_alloc_small_fast`.
+        unsafe { Inner::alloc_fast_bytes(owner_this(), size) }
+    }
+
+    /// Fast zeroed small-class allocation (`size <= MAX_SMALL`, alignment <= 16)
+    /// for C `calloc`: skips clearing virgin zeroed pages and zeroes only `size`
+    /// bytes on reused blocks.
+    #[doc(hidden)]
+    #[inline(always)]
+    pub fn _alloc_zeroed_fast(size: usize) -> Option<NonNull<u8>> {
+        // SAFETY: as `_alloc_small_fast`.
+        unsafe { Inner::alloc_zeroed_fast_bytes(owner_this(), size) }
+    }
+
+    /// Exact-size zeroed allocation slow path (for `GlobalAlloc::alloc_zeroed`
+    /// and C `calloc`): zeroes at least `layout.size()` bytes (skipping virgin
+    /// zeroed memory).
+    #[doc(hidden)]
+    pub fn _alloc_zeroed_exact(layout: Layout) -> *mut u8 {
+        if CURRENT.with(Cell::get) == torn() {
+            return match ShardAlloc::new().allocate(layout) {
+                Ok(b) => {
+                    // SAFETY: a fresh block of at least `layout.size()` bytes.
+                    unsafe { ptr::write_bytes(b.as_ptr().cast::<u8>(), 0, layout.size()) };
+                    b.cast::<u8>().as_ptr()
+                }
+                Err(AllocError) => ptr::null_mut(),
+            };
+        }
+        // SAFETY: current thread's heap; no other reference is live.
+        match unsafe { (*current()).alloc_zeroed_exact(layout) } {
+            Ok(b) => b.cast::<u8>().as_ptr(),
+            Err(AllocError) => ptr::null_mut(),
         }
     }
 
-    /// [`LocalHeap::trim`](crate::LocalHeap::trim) for the current thread's heap.
+    /// Attempts to grow a local medium block in place for C `realloc`.
+    #[doc(hidden)]
+    #[inline]
+    pub unsafe fn _try_grow_medium_in_place(ptr: NonNull<u8>, new_size: usize) -> bool {
+        // SAFETY: caller's contract; `owner_this()` is dereferenced only if it matches segment owner.
+        unsafe { Inner::try_grow_medium_in_place(owner_this(), ptr.as_ptr(), new_size) }
+    }
+
+    /// [`LocalHeap::trim`](crate::LocalHeap::trim) for the current thread's heap,
+    /// plus the global segment and large-mapping cache.
     pub fn trim() {
         if let Some(h) = existing() {
             // SAFETY: as `stats`.
             unsafe { (*h).trim() }
         }
+        crate::cache::purge_all();
     }
 }
 
 // SAFETY: forwards to the `Allocator` methods below, which uphold the
 // allocator contract; failure is a null pointer.
 unsafe impl GlobalAlloc for ShardAlloc {
-    #[inline]
+    /// The fast path only, small enough to inline into a caller (`malloc`);
+    /// everything else is one cold tail call, so the fast path saves no registers.
+    #[inline(always)]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        match Allocator::allocate(self, layout) {
-            Ok(b) => b.cast::<u8>().as_ptr(),
-            Err(AllocError) => ptr::null_mut(),
+        // SAFETY: as `Allocator::allocate`; `GlobalAlloc::alloc` requires nonzero size.
+        match unsafe { Inner::alloc_fast_ptr(owner_this(), layout) } {
+            Some(p) => p.as_ptr(),
+            None => global_alloc_slow(layout),
         }
     }
 
@@ -867,10 +1113,7 @@ unsafe impl GlobalAlloc for ShardAlloc {
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        match Allocator::allocate_zeroed(self, layout) {
-            Ok(b) => b.cast::<u8>().as_ptr(),
-            Err(AllocError) => ptr::null_mut(),
-        }
+        ShardAlloc::_alloc_zeroed_exact(layout)
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
@@ -887,6 +1130,13 @@ unsafe impl GlobalAlloc for ShardAlloc {
             r.map_or(ptr::null_mut(), |b| b.cast::<u8>().as_ptr())
         }
     }
+}
+
+/// `GlobalAlloc::alloc` after the fast path found no block.
+#[cold]
+#[inline(never)]
+fn global_alloc_slow(layout: Layout) -> *mut u8 {
+    allocate_slow(owner_this(), layout).map_or(ptr::null_mut(), |b| b.cast::<u8>().as_ptr())
 }
 
 // SAFETY: forwards to the current thread's heap, which upholds the allocator
@@ -1003,7 +1253,7 @@ unsafe fn resize(ptr: NonNull<u8>, old: Layout, new: Layout) -> Result<NonNull<[
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A pointer handed back from a thread that has exited.
@@ -1019,7 +1269,7 @@ mod tests {
 
     fn record_stats(r: Sent<Record>) -> Stats {
         // SAFETY: records are never freed; the owning thread has exited.
-        unsafe { (*(*r.0).inner.get()).stats }
+        unsafe { (*(*r.0).inner.get()).compute_stats() }
     }
 
     fn current_record() -> Sent<Record> {
@@ -1030,7 +1280,7 @@ mod tests {
     /// time, so each test sees the pool it set up.
     static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    fn serial() -> std::sync::MutexGuard<'static, ()> {
+    pub(crate) fn serial() -> std::sync::MutexGuard<'static, ()> {
         SERIAL.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -1164,15 +1414,49 @@ mod tests {
     }
 
     #[test]
+    fn a_large_block_freed_elsewhere_is_reused_before_a_fresh_mapping() {
+        let _g = serial();
+        // Test both medium span (168_524 B) and OS large mapping (3 MiB).
+        for size in [168_524usize, 3 << 20] {
+            let l = Layout::from_size_align(size, 8).unwrap();
+            let p = Sent(ShardAlloc::new().allocate(l).unwrap().cast::<u8>().as_ptr());
+            let addr = p.0.addr();
+            std::thread::spawn(move || {
+                let p = p;
+                // SAFETY: a live block allocated with `l`, freed once.
+                unsafe { ShardAlloc::new().deallocate(NonNull::new(p.0.cast_mut()).unwrap(), l) }
+            })
+            .join()
+            .unwrap();
+            let mapped = ShardAlloc::stats().mapped_bytes;
+            let q = ShardAlloc::new().allocate(l).unwrap().cast::<u8>();
+            assert_eq!(
+                q.as_ptr().addr(),
+                addr,
+                "size {size}: fresh mapping instead of the one sent home"
+            );
+            assert_eq!(ShardAlloc::stats().mapped_bytes, mapped);
+            // SAFETY: allocated above with `l`.
+            unsafe { ShardAlloc::new().deallocate(q, l) };
+        }
+    }
+
+    #[test]
     fn usable_size_is_the_block_size() {
         let _g = serial();
         let cases = [
             (1, 1),
             (24, 8),
             (1000, 16),
+            (4096, 4096),
             (100_000, 64),
             (300_000, 8),
+            (300_000, 1 << 16),
             (300_000, 1 << 20),
+            (3 << 20, 8),
+            (3 << 20, 1 << 20),
+            (3 << 20, 4 << 20),
+            (3 << 20, 8 << 20),
         ];
         for (size, align) in cases {
             let l = Layout::from_size_align(size, align).unwrap();
@@ -1190,13 +1474,20 @@ mod tests {
     #[test]
     fn free_unsized_on_another_thread_sends_the_block_home() {
         let _g = serial();
-        let blocks: Vec<Sent<u8>> = [64usize, 1024, 4096, 300_000]
-            .iter()
-            .map(|&s| {
-                let l = Layout::from_size_align(s, 8).unwrap();
-                Sent(ShardAlloc::new().allocate(l).unwrap().cast::<u8>().as_ptr())
-            })
-            .collect();
+        let blocks: Vec<Sent<u8>> = [
+            (64usize, 8usize),
+            (1024, 8),
+            (4096, 4096),
+            (300_000, 8),
+            (3 << 20, 8),
+            (3 << 20, 4 << 20),
+        ]
+        .iter()
+        .map(|&(s, a)| {
+            let l = Layout::from_size_align(s, a).unwrap();
+            Sent(ShardAlloc::new().allocate(l).unwrap().cast::<u8>().as_ptr())
+        })
+        .collect();
         std::thread::spawn(move || {
             for b in blocks {
                 // SAFETY: live blocks of the spawning thread's heap.
@@ -1478,7 +1769,7 @@ mod tests {
     #[test]
     fn record_heaps_sit_clear_of_page_start_blocks() {
         let _s = serial();
-        // The first block of every page starts 64 KiB-aligned; small classes put
+        // The first block of every page starts 16 KiB-aligned; small classes put
         // their hottest block in the first KiB of a 4 KiB page. The heap's queue
         // heads and counters must not share those low 12 address bits, or each
         // store to that block stalls the next load of the heap (4K aliasing).
@@ -1486,8 +1777,8 @@ mod tests {
         let off = current_record().0.addr() % PAGE;
         assert!(off >= 1024, "record heap at page offset {off:#x}");
         assert!(
-            off + size_of::<Record>() <= PAGE,
-            "record heap crosses a page"
+            off + size_of::<Record>() <= RECORD_MAP_SIZE,
+            "record heap exceeds its mapping"
         );
     }
 
@@ -1619,5 +1910,162 @@ mod tests {
             r = unsafe { (*r).next };
         }
         assert_eq!(seen, 8);
+    }
+
+    // ---- Wave 3 regression tests (T4: BatchCache, T6: fork vs CACHE lock) --
+
+    #[test]
+    fn t4_batch_cache_edge_cases() {
+        let _g = serial();
+        let heap = heap::LocalHeap::new();
+        let dest = new_record();
+        let mut batch = BatchCache::new();
+
+        // 1. Single >= 256 B remote free (`listed == 0` in `close_carrier` -> untagged plain msg).
+        let l256 = Layout::new::<[u8; 256]>();
+        let keep256 = heap.allocate(l256).unwrap();
+        let b1 = heap.allocate(l256).unwrap().cast::<u8>().as_ptr();
+        // SAFETY: live block of `heap`; `dest` is a dedicated mailbox.
+        unsafe {
+            assert!(!batch.add(dest, heap::small_msg(b1), l256.size()));
+            batch.flush_all();
+            let m = (*dest).remote.take_all();
+            assert_eq!(m, b1, "single carrier with listed==0 must flush untagged");
+            assert!(heap.inner().free_msgs(m, 4).is_null());
+        }
+
+        // 2. Carrier filled to exact `room` (256 B -> room = 256/8 - 2 = 30 listed + 1 carrier = 31).
+        let bs31: Vec<*mut u8> = (0..31)
+            .map(|_| heap.allocate(l256).unwrap().cast::<u8>().as_ptr())
+            .collect();
+        // SAFETY: live blocks of `heap`.
+        unsafe {
+            for &p in &bs31 {
+                batch.add(dest, heap::small_msg(p), l256.size());
+            }
+            batch.flush_all();
+            let m = (*dest).remote.take_all();
+            assert!(!m.is_null());
+            assert!(heap.inner().free_msgs(m, 4).is_null());
+            heap.deallocate(keep256.cast(), l256);
+        }
+        assert_eq!(heap.stats().allocated_bytes, 0);
+
+        // 3. Mixed group (< 256 B) + carrier (>= 256 B) + medium + large in one slot.
+        let l64 = Layout::new::<[u8; 64]>();
+        let l1k = Layout::new::<[u8; 1024]>();
+        let lmed = Layout::from_size_align(256 << 10, 16).unwrap();
+        let lbig = Layout::from_size_align(3 << 20, 16).unwrap();
+        let g1 = heap.allocate(l64).unwrap().cast::<u8>().as_ptr();
+        let g2 = heap.allocate(l64).unwrap().cast::<u8>().as_ptr();
+        let c1 = heap.allocate(l1k).unwrap().cast::<u8>().as_ptr();
+        let c2 = heap.allocate(l1k).unwrap().cast::<u8>().as_ptr();
+        let m1 = heap.allocate(lmed).unwrap().cast::<u8>().as_ptr();
+        let lg1 = heap.allocate(lbig).unwrap().cast::<u8>().as_ptr();
+        // SAFETY: live blocks of `heap` (`LocalHeap` large header sits at `lg1 - PAGE`).
+        unsafe {
+            batch.add(dest, heap::small_msg(g1), l64.size());
+            batch.add(dest, heap::small_msg(g2), l64.size());
+            batch.add(dest, heap::small_msg(c1), l1k.size());
+            batch.add(dest, heap::small_msg(c2), l1k.size());
+            // Medium block triggers immediate flush due to >= SLOT_FLUSH_UNITS.
+            assert!(batch.add(dest, heap::small_msg(m1), lmed.size()));
+            // Large block triggers immediate flush due to unit saturation.
+            let h = heap::large_header_before(lg1);
+            assert!(batch.add(dest, heap::large_header_msg(h), lbig.size()));
+            let mut m = (*dest).remote.take_all();
+            while !m.is_null() {
+                m = heap.inner().free_msgs(m, 64);
+            }
+        }
+        assert_eq!(heap.stats().allocated_bytes, 0);
+
+        // 4. Multi-page 16 B group burst: 4095 x 16 B blocks spanning multiple 16 KiB slots (tests max count & i16 offset).
+        if !cfg!(miri) {
+            let l16 = Layout::new::<[u8; 16]>();
+            let keep16 = heap.allocate(l16).unwrap();
+            let b4095: Vec<*mut u8> = (0..4095)
+                .map(|_| heap.allocate(l16).unwrap().cast::<u8>().as_ptr())
+                .collect();
+            // SAFETY: live 16 B blocks of one slot.
+            unsafe {
+                for &p in &b4095 {
+                    batch.add(dest, heap::small_msg(p), l16.size());
+                }
+                batch.flush_all();
+                let mut m = (*dest).remote.take_all();
+                while !m.is_null() {
+                    m = heap.inner().free_msgs(m, 64);
+                }
+                heap.deallocate(keep16.cast(), l16);
+            }
+            assert_eq!(heap.stats().allocated_bytes, 0);
+        }
+
+        // 5. Two colliding destinations (find two records mapping to the same slot index).
+        let mut records = Vec::new();
+        let mut pair = None;
+        for _ in 0..200 {
+            let r = new_record();
+            let idx = BatchCache::slot_index(r);
+            if let Some(&prev) = records.iter().find(|&&p| BatchCache::slot_index(p) == idx) {
+                pair = Some((prev, r));
+                break;
+            }
+            records.push(r);
+        }
+        if let Some((d1, d2)) = pair {
+            let p1 = heap.allocate(l64).unwrap().cast::<u8>().as_ptr();
+            let p2 = heap.allocate(l64).unwrap().cast::<u8>().as_ptr();
+            // SAFETY: live blocks; collision on `d2` must flush `d1`.
+            unsafe {
+                batch.add(d1, heap::small_msg(p1), l64.size());
+                batch.add(d2, heap::small_msg(p2), l64.size());
+                let m1 = (*d1).remote.take_all();
+                assert_eq!(m1, p1, "colliding slot must flush previous destination");
+                batch.flush_all();
+                let m2 = (*d2).remote.take_all();
+                assert_eq!(m2, p2);
+                assert!(heap.inner().free_msgs(m1, 4).is_null());
+                assert!(heap.inner().free_msgs(m2, 4).is_null());
+            }
+            assert_eq!(heap.stats().allocated_bytes, 0);
+        }
+    }
+
+    #[cfg(all(target_os = "linux", not(miri)))]
+    #[test]
+    fn t6_fork_while_another_thread_holds_the_cache_lock() {
+        let _g = serial();
+        // Ensure fork handlers are registered.
+        drop(Box::new_in(1u64, ShardAlloc::new()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            // SAFETY: paired unlock below.
+            unsafe { crate::cache::lock_for_fork() };
+            tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            // SAFETY: lock held above.
+            unsafe { crate::cache::unlock_for_fork() };
+        });
+        rx.recv().unwrap();
+        // SAFETY: fork; child touches global cache via large alloc/trim and `_exit`s.
+        match unsafe { libc::fork() } {
+            0 => unsafe {
+                let mut big: Vec<u8, ShardAlloc> = Vec::new_in(ShardAlloc::new());
+                big.resize(3 << 20, 7);
+                drop(big);
+                ShardAlloc::trim();
+                libc::_exit(0)
+            },
+            pid => {
+                assert!(pid > 0);
+                let mut st = 0;
+                // SAFETY: waiting for our own child.
+                assert_eq!(unsafe { libc::waitpid(pid, &mut st, 0) }, pid);
+                assert!(libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0);
+            }
+        }
+        holder.join().unwrap();
     }
 }

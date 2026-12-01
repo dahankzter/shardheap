@@ -2,7 +2,7 @@
 //! block dies.
 //!
 //! The reap's state lives in the heap (`Inner::reap_*`): one current bump page.
-//! A reap page is a single 64 KiB slot whose descriptor has class `REAP_CLASS`
+//! A reap page is a single 16 KiB slot whose descriptor has class `REAP_CLASS`
 //! and is never in a class queue. `used` counts its live blocks; nothing else in
 //! the descriptor is used.
 
@@ -32,13 +32,13 @@ fn eligible(layout: Layout) -> bool {
 /// Arena-speed allocation with individual frees, for objects that mostly die
 /// together while a few outlive the rest.
 ///
-/// Blocks are bump-allocated from 64 KiB pages of a [`LocalHeap`]. Freeing a
+/// Blocks are bump-allocated from 16 KiB pages of a [`LocalHeap`]. Freeing a
 /// block only decrements its page's live count. When the count reaches zero, the
 /// page goes back to the heap, or, if it is the current bump page, the bump
 /// pointer rewinds to its start. There is no `reset` and no lifetime tying blocks
 /// to a scope: a block lives as long as it is needed, and a straggler pins only
 /// its own page rather than a whole arena. The trade-off is the reverse of an
-/// arena's: one live block keeps its whole 64 KiB page resident.
+/// arena's: one live block keeps its whole 16 KiB page resident.
 ///
 /// Requests above 8 KiB, or aligned above 4 KiB, go to the heap's normal size
 /// classes, so a `Vec` that keeps growing moves there once it is large.
@@ -102,7 +102,7 @@ impl Inner {
         self.reap_ptr = start.wrapping_add(layout.size());
         // SAFETY: something fit, so `room > 0` and `reap_page` is the live page.
         unsafe { (*self.reap_page).used += 1 };
-        self.stats.allocated_bytes += layout.size();
+        self.non_small_bytes += layout.size();
         Some(slice(start, layout.size()))
     }
 
@@ -135,13 +135,16 @@ impl Inner {
         self.heartbeat();
         // SAFETY: `claim_span` returns a fresh, zeroed descriptor of this heap.
         unsafe {
-            let page = self.claim_span(1)?;
+            let (page, _) = self.claim_span(1)?;
             (*page).class = REAP_CLASS;
+            (*page).used = -1; // 0 live blocks (matches `Page::used_count` convention)
+            let seg = segment::segment_of(page.cast());
+            let start = segment::page_start(seg, page);
             let old = self.reap_page;
-            debug_assert!(old.is_null() || (*old).used > 0);
+            debug_assert!(old.is_null() || (*old).used >= 0);
             self.reap_page = page;
-            self.reap_ptr = (*page).start;
-            self.reap_end = (*page).start.add(SLOT_SIZE);
+            self.reap_ptr = start;
+            self.reap_end = start.add(SLOT_SIZE);
             self.stats.reap_pages += 1;
         }
         Ok(self
@@ -170,19 +173,20 @@ impl Inner {
             // SAFETY: allocated by the heap with this layout (see `reap_alloc`).
             return unsafe { self.dealloc(p, layout) };
         }
-        self.stats.allocated_bytes -= size;
+        self.non_small_bytes -= size;
         // SAFETY: `p` is a live reap block, so it lies in a live reap page.
         unsafe {
-            let page = segment::page_of(segment::segment_of(p), p);
+            let seg = segment::segment_of(p);
+            let page = segment::page_of_single(seg, p);
             debug_assert_eq!((*page).class, REAP_CLASS, "not a reap block");
             (*page).used -= 1;
             if page == self.reap_page {
-                if (*page).used == 0 {
-                    self.reap_ptr = (*page).start; // all died: reuse the whole page
+                if (*page).used < 0 {
+                    self.reap_ptr = self.reap_end.sub(SLOT_SIZE); // all died: reuse the whole page
                 } else if p.wrapping_add(size) == self.reap_ptr {
                     self.reap_ptr = p; // most recent block: give its bytes back
                 }
-            } else if (*page).used == 0 {
+            } else if (*page).used < 0 {
                 self.release_reap_page(page);
             }
         }
@@ -201,7 +205,7 @@ impl Inner {
         let page = self.reap_page;
         // SAFETY: a non-null `reap_page` is a live reap page of this heap.
         unsafe {
-            if !page.is_null() && (*page).used == 0 {
+            if !page.is_null() && (*page).used < 0 {
                 self.reap_page = ptr::null_mut();
                 self.reap_ptr = ptr::null_mut();
                 self.reap_end = ptr::null_mut();
@@ -244,13 +248,12 @@ impl Inner {
                         && new.size() <= self.reap_end.addr() - p.addr()
                     {
                         self.reap_ptr = p.add(new.size());
-                        self.stats.allocated_bytes =
-                            self.stats.allocated_bytes - old.size() + new.size();
+                        self.non_small_bytes = self.non_small_bytes - old.size() + new.size();
                         return Ok(slice(p, new.size()));
                     }
                     if new.size() <= old.size() {
                         // The tail stays unused until the page is recycled.
-                        self.stats.allocated_bytes -= old.size() - new.size();
+                        self.non_small_bytes -= old.size() - new.size();
                         return Ok(slice(p, new.size()));
                     }
                 }
@@ -316,9 +319,9 @@ mod tests {
         let heap = LocalHeap::new();
         let reap = heap.reap();
         let l = Layout::from_size_align(1024, 8).unwrap();
-        // 64 blocks of 1 KiB fill a page; 200 blocks take 4 pages.
+        let per_page = SLOT_SIZE / l.size();
         let blocks: Vec<_> = (0..200).map(|_| reap.allocate(l).unwrap()).collect();
-        assert_eq!(heap.stats().reap_pages, 4);
+        assert_eq!(heap.stats().reap_pages, 200usize.div_ceil(per_page));
         for b in &blocks[1..] {
             // SAFETY: live reap blocks allocated with `l`.
             unsafe { reap.deallocate(b.cast(), l) };
@@ -326,9 +329,10 @@ mod tests {
         // The straggler's page, plus the current (now empty, rewound) bump page.
         assert_eq!(heap.stats().reap_pages, 2);
         let again = reap.allocate(l).unwrap();
+        let last_page_first = (200 / per_page) * per_page;
         assert_eq!(
             again.cast::<u8>(),
-            blocks[192].cast::<u8>(),
+            blocks[last_page_first].cast::<u8>(),
             "bump page rewound"
         );
         // SAFETY: as above.

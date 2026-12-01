@@ -75,10 +75,14 @@ fn zeroed_and_realloc_keep_their_promises() {
 #[test]
 fn small_boxes_free_through_their_narrow_pointers() {
     // A `Box<u8>`'s pointer is narrowed to one byte; freeing writes a link
-    // word into the block.
+    // word into the block. `Vec<Box<u64>>` exercises `group_msg`'s offset 8..16
+    // metadata write on an 8-byte `Box` under Tree Borrows.
     drop(Box::new(1u8));
-    let boxes: Vec<Box<u32>> = (0..64).map(Box::new).collect();
-    std::thread::spawn(move || drop(boxes)).join().unwrap();
+    let boxes32: Vec<Box<u32>> = (0..64).map(Box::new).collect();
+    let boxes64: Vec<Box<u64>> = (0..64u64).map(Box::new).collect();
+    std::thread::spawn(move || drop((boxes32, boxes64)))
+        .join()
+        .unwrap();
 }
 
 #[test]

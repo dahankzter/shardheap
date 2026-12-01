@@ -3,12 +3,13 @@
 //! A shared-nothing heap for Rust's stable [`Allocator`](core::alloc::Allocator) API
 //! (Rust 1.100), built on mimalloc's design:
 //!
-//! - 4 MiB segments aligned to their size, so a block's metadata is one address
+//! - 1 MiB segments aligned to their size, so a block's metadata is one address
 //!   mask away; no per-object header.
-//! - Free lists sharded per 64 KiB page instead of per size class, with a separate
+//! - Free lists sharded per 16 KiB page instead of per size class, with a separate
 //!   `local_free` list swapped in when `free` runs dry.
-//! - 88 size classes at most 12.5% apart, up to 128 KiB; larger blocks get their
-//!   own mapping, grown in place with `mremap` on Linux.
+//! - 88 size classes at most 12.5% apart, up to 128 KiB, plus medium single-block
+//!   spans up to 512 KiB; larger blocks come from shared 64 MiB arenas (`ShardAlloc`)
+//!   or their own OS mapping, grown in place with `mremap` on Linux.
 //! - Empty segments are cached, then their memory is returned to the OS after a
 //!   delay.
 //!
@@ -57,6 +58,8 @@
 #![warn(missing_docs)]
 
 mod arena;
+#[cfg(not(loom))]
+mod cache;
 mod class;
 mod heap;
 mod os;

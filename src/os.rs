@@ -14,6 +14,21 @@ mod imp {
     use super::PAGE;
     use core::ptr::{self, NonNull};
 
+    /// Saves and restores `errno` around a cold OS cleanup/advice syscall so
+    /// `free()` never clobbers `errno` (POSIX.1-2024) and successful `malloc()`
+    /// never leaks a harmless `madvise` failure into `errno`.
+    #[inline(always)]
+    unsafe fn preserving_errno<R>(f: impl FnOnce() -> R) -> R {
+        // SAFETY: thread-local `errno` pointer.
+        unsafe {
+            let loc = libc::__errno_location();
+            let saved = *loc;
+            let r = f();
+            *loc = saved;
+            r
+        }
+    }
+
     /// # Safety
     /// `size` is a nonzero multiple of `PAGE`; `align` is a power of two `>= PAGE`.
     pub(crate) unsafe fn map_aligned(size: usize, align: usize) -> Option<NonNull<u8>> {
@@ -40,11 +55,15 @@ mod imp {
         let tail = total - head - size;
         // SAFETY: both trimmed ranges lie inside the mapping created above.
         unsafe {
-            if head > 0 {
-                libc::munmap(raw.cast(), head);
-            }
-            if tail > 0 {
-                libc::munmap(raw.add(head + size).cast(), tail);
+            if head > 0 || tail > 0 {
+                preserving_errno(|| {
+                    if head > 0 {
+                        libc::munmap(raw.cast(), head);
+                    }
+                    if tail > 0 {
+                        libc::munmap(raw.add(head + size).cast(), tail);
+                    }
+                });
             }
         }
         NonNull::new(raw.wrapping_add(head))
@@ -74,14 +93,14 @@ mod imp {
     /// `p` and `size` are a reservation from `reserve`, no longer used.
     pub(crate) unsafe fn unreserve(p: NonNull<u8>, size: usize) {
         // SAFETY: caller's contract.
-        unsafe { libc::munmap(p.as_ptr().cast(), size) };
+        unsafe { preserving_errno(|| libc::munmap(p.as_ptr().cast(), size)) };
     }
 
     /// # Safety
     /// `p`/`size` describe a mapping returned by `map_aligned` or `remap`.
     pub(crate) unsafe fn unmap(p: NonNull<u8>, size: usize, _align: usize) {
         // SAFETY: caller guarantees the range is one of our mappings.
-        unsafe { libc::munmap(p.as_ptr().cast(), size) };
+        unsafe { preserving_errno(|| libc::munmap(p.as_ptr().cast(), size)) };
     }
 
     /// Resizes a mapping, possibly moving it. Page alignment only.
@@ -99,6 +118,17 @@ mod imp {
         }
     }
 
+    /// Resizes a mapping strictly in place without moving it (preserving any
+    /// alignment above `PAGE`).
+    ///
+    /// # Safety
+    /// As `remap`.
+    pub(crate) unsafe fn remap_in_place(p: NonNull<u8>, old: usize, new: usize) -> bool {
+        // SAFETY: caller guarantees the range is one of our mappings.
+        let r = unsafe { preserving_errno(|| libc::mremap(p.as_ptr().cast(), old, new, 0)) };
+        r != libc::MAP_FAILED
+    }
+
     /// Asks for (`true`) or refuses (`false`) transparent huge pages on a range.
     ///
     /// # Safety
@@ -111,16 +141,19 @@ mod imp {
         };
         // SAFETY: caller guarantees the range is ours. Failure (no THP support)
         // leaves the kernel's policy in place, which is harmless.
-        unsafe { libc::madvise(p.as_ptr().cast(), size, advice) };
+        unsafe { preserving_errno(|| libc::madvise(p.as_ptr().cast(), size, advice)) };
     }
 
-    /// Returns the physical pages to the OS; the range reads as zero afterwards.
+    /// Returns the physical pages to the OS; returns `true` iff `madvise`
+    /// succeeded, in which case the range is guaranteed to read as zero afterwards.
     ///
     /// # Safety
     /// The range lies inside one of our mappings and holds no live data.
-    pub(crate) unsafe fn purge(p: NonNull<u8>, size: usize) {
+    pub(crate) unsafe fn purge(p: NonNull<u8>, size: usize) -> bool {
         // SAFETY: caller guarantees the range is ours and unused.
-        unsafe { libc::madvise(p.as_ptr().cast(), size, libc::MADV_DONTNEED) };
+        unsafe {
+            preserving_errno(|| libc::madvise(p.as_ptr().cast(), size, libc::MADV_DONTNEED) == 0)
+        }
     }
 
     /// Milliseconds on a monotonic clock. The coarse clock is read from the
@@ -168,7 +201,13 @@ mod imp {
         None
     }
 
-    pub(crate) unsafe fn purge(_p: NonNull<u8>, _size: usize) {}
+    pub(crate) unsafe fn remap_in_place(_p: NonNull<u8>, _old: usize, _new: usize) -> bool {
+        false
+    }
+
+    pub(crate) unsafe fn purge(_p: NonNull<u8>, _size: usize) -> bool {
+        false
+    }
 
     pub(crate) unsafe fn advise_huge(_p: NonNull<u8>, _size: usize, _huge: bool) {}
 
@@ -180,7 +219,9 @@ mod imp {
     }
 }
 
-pub(crate) use imp::{advise_huge, map_aligned, now_ms, purge, remap, reserve, unmap, unreserve};
+pub(crate) use imp::{
+    advise_huge, map_aligned, now_ms, purge, remap, remap_in_place, reserve, unmap, unreserve,
+};
 
 use core::alloc::{AllocError, Allocator, Layout};
 

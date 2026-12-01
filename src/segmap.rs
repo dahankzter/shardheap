@@ -1,10 +1,10 @@
-//! The segment map: one bit per 4 MiB of address space, set while a segment
+//! The segment map: one bit per 1 MiB of address space, set while a segment
 //! lives there. It tells a small block (inside a segment) from a large one
 //! (its own mapping) by address alone, for frees that come without a size
 //! (`ShardAlloc::free_unsized`, C `free`).
 //!
 //! The map covers the user address space (47 bits on x86-64, 48 on aarch64):
-//! 4 or 8 MiB reserved on first use, of which only the pages holding bits for
+//! 16 or 32 MiB reserved on first use, of which only the pages holding bits for
 //! segments ever become resident. Bits are atomics: segments are made and
 //! released by many threads at once. A segment's bit is set before any of its
 //! blocks exists and cleared after the last one is gone, so for a live block
@@ -78,8 +78,12 @@ pub(crate) fn unmark(seg: *mut Segment) {
     }
 }
 
-/// Whether `p` lies in a live segment.
-#[inline]
+/// Whether `p` lies in a live segment. Out-of-line and cold because
+/// `is_small` handles ~98% of small blocks with a low-bits alignment test first;
+/// keeping the bitmap lookup out of line keeps `free`'s fast path straight-line.
+#[cfg(test)]
+#[cold]
+#[inline(never)]
 pub(crate) fn is_segment(p: *const u8) -> bool {
     let m = MAP.load(Acquire);
     match (m.is_null(), slot(p)) {
@@ -103,12 +107,18 @@ mod tests {
         let small = heap.allocate(l64).unwrap().cast::<u8>();
         assert!(is_segment(small.as_ptr()));
         for align in [PAGE, 4 << 20, 8 << 20] {
-            let l = Layout::from_size_align(300_000, align).unwrap();
+            let l = Layout::from_size_align(3 << 20, align).unwrap();
             let big = heap.allocate(l).unwrap().cast::<u8>();
             assert!(!is_segment(big.as_ptr()), "align {align}");
             // SAFETY: allocated above with `l`.
             unsafe { heap.deallocate(big, l) };
         }
+        // Medium spans (128 KiB < size <= 512 KiB, align <= 16 KiB) live inside segments.
+        let l_med = Layout::from_size_align(300_000, PAGE).unwrap();
+        let med = heap.allocate(l_med).unwrap().cast::<u8>();
+        assert!(is_segment(med.as_ptr()));
+        // SAFETY: allocated above with `l_med`.
+        unsafe { heap.deallocate(med, l_med) };
         // SAFETY: allocated above with `l64`.
         unsafe { heap.deallocate(small, l64) };
     }

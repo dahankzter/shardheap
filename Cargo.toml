@@ -34,7 +34,12 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)', 'cfg(alloc_mimallo
 name = "alloc"
 harness = false
 
+[profile.release]
+lto = "fat"
+codegen-units = 1
+
 [profile.bench]
+lto = "thin"
 codegen-units = 1
 debug = true
 

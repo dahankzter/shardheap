@@ -1,8 +1,8 @@
 //! A fixed memory region a heap takes all its memory from, for memory that must
 //! stay in one known range (io_uring registered buffers, RDMA, shared memory).
 //!
-//! The region is carved into 64 KiB granules tracked by a bitmap. Segments take
-//! 64 granules at a 4 MiB-aligned position; large blocks take a run of granules.
+//! The region is carved into 16 KiB granules tracked by a bitmap. Segments take
+//! 64 granules at a 1 MiB-aligned position; large blocks take a run of granules.
 //! Freed memory goes back to the bitmap only: it is never unmapped or purged while
 //! the region lives, because registered memory is pinned and the device may still
 //! hold references to the physical pages.
@@ -16,7 +16,7 @@ use crate::segment::{SEGMENT_SIZE, SLOT_SIZE};
 const GRANULE: usize = SLOT_SIZE;
 
 pub(crate) struct Region {
-    /// Start of the mapping (4 MiB-aligned) and its length in bytes.
+    /// Start of the mapping (1 MiB-aligned) and its length in bytes.
     base: NonNull<u8>,
     len: usize,
     /// Bit `i` set: granule `i` is in use.
@@ -27,7 +27,7 @@ pub(crate) struct Region {
 }
 
 impl Region {
-    /// Maps a region of at least `len` bytes (rounded up to 4 MiB), asking for
+    /// Maps a region of at least `len` bytes (rounded up to 1 MiB), asking for
     /// huge pages when `huge` is true.
     pub(crate) fn map(len: usize, huge: Option<bool>) -> Option<Region> {
         let len = len.max(1).checked_next_multiple_of(SEGMENT_SIZE)?;
@@ -74,10 +74,10 @@ impl Region {
     /// to `align`, first fit. The memory is not zeroed.
     pub(crate) fn alloc(&mut self, size: usize, align: usize) -> Option<NonNull<u8>> {
         if align > SEGMENT_SIZE {
-            return None; // the base is only 4 MiB-aligned: the OS serves these
+            return None; // the base is only 1 MiB-aligned: the OS serves these
         }
         let n = size.checked_next_multiple_of(GRANULE)? / GRANULE;
-        let step = (align / GRANULE).max(1); // the base is 4 MiB-aligned
+        let step = (align / GRANULE).max(1); // the base is 1 MiB-aligned
         let mut g = 0;
         while g + n <= self.granules {
             // Whole words of used granules are skipped quickly.
@@ -142,14 +142,14 @@ mod tests {
 
     #[test]
     fn first_fit_alignment_and_reuse() {
-        let mut r = Region::map(12 << 20, None).unwrap();
-        let a = r.alloc(100_000, PAGE).unwrap(); // 2 granules
+        let mut r = Region::map(3 * SEGMENT_SIZE, None).unwrap();
+        let a = r.alloc(2 * GRANULE, PAGE).unwrap(); // 2 granules
         let s = r.alloc(SEGMENT_SIZE, SEGMENT_SIZE).unwrap();
         assert_eq!(s.addr().get() % SEGMENT_SIZE, 0);
         assert_ne!(s, r.base, "granules 0-1 are taken, so the segment moves on");
         let b = r.alloc(GRANULE, PAGE).unwrap();
         assert_eq!(b.addr().get(), a.addr().get() + 2 * GRANULE, "first fit");
-        r.free(a, 100_000);
+        r.free(a, 2 * GRANULE);
         assert_eq!(r.alloc(GRANULE, PAGE), Some(a), "freed granules are reused");
         assert!(r.alloc(SEGMENT_SIZE, SEGMENT_SIZE).is_some());
         assert!(r.alloc(SEGMENT_SIZE, SEGMENT_SIZE).is_none(), "full");
@@ -158,7 +158,7 @@ mod tests {
 
     #[test]
     fn grows_in_place_into_free_granules() {
-        let mut r = Region::map(4 << 20, None).unwrap();
+        let mut r = Region::map(SEGMENT_SIZE, None).unwrap();
         let a = r.alloc(GRANULE, PAGE).unwrap();
         assert!(r.try_grow(a, GRANULE, 3 * GRANULE));
         let b = r.alloc(GRANULE, PAGE).unwrap();

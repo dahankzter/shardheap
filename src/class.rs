@@ -9,14 +9,34 @@ use core::alloc::Layout;
 
 use crate::segment::SLOT_SIZE;
 
-/// Largest block served from pages; anything bigger takes the large path.
+/// Largest block served from small size-class pages.
 pub(crate) const MAX_SMALL: usize = 128 * 1024;
+
+/// Largest single-block medium span served directly from 1 MiB segments
+/// (`align <= SLOT_SIZE`, up to 32 × 16 KiB slots); anything larger takes
+/// the shared 64 MiB arena or OS large-mapping path.
+pub(crate) const MAX_MEDIUM: usize = 512 << 10;
 
 /// Number of size classes.
 pub(crate) const NUM_CLASSES: usize = 88;
 
+/// Pseudo-class stored in `Page::class` and `Segment::classes` for medium
+/// single-block spans (`MAX_SMALL < size <= MAX_MEDIUM`, `align <= SLOT_SIZE`).
+pub(crate) const MEDIUM_CLASS: u8 = NUM_CLASSES as u8;
+
+const _: () = assert!((MEDIUM_CLASS as usize) < (crate::reap::REAP_CLASS as usize));
+
+/// Largest size served via the O(1) direct lookup table (`direct[0..DIRECT_SLOTS]`).
+pub(crate) const DIRECT_MAX: usize = 1024;
+/// Entries in the direct lookup table: `(size + 15) >> 4` for `0..=DIRECT_MAX`.
+pub(crate) const DIRECT_SLOTS: usize = DIRECT_MAX / 16 + 1;
+/// Highest size class covered by the direct lookup table (`size_of(31) == 1024`).
+pub(crate) const DIRECT_MAX_CLASS: usize = 31;
+/// Highest size class whose pages always span a single 16 KiB slot (`size_of(47) == 4096`).
+pub(crate) const MAX_SINGLE_SLOT_CLASS: usize = 47;
+
 /// Minimum number of blocks a multi-slot page should hold.
-const MIN_BLOCKS_PER_PAGE: usize = 8;
+const MIN_BLOCKS_PER_PAGE: usize = 4;
 
 const fn compute_size(c: usize) -> usize {
     if c < 8 {
@@ -39,6 +59,21 @@ const SIZES: [usize; NUM_CLASSES] = {
 };
 
 const _: () = assert!(SIZES[NUM_CLASSES - 1] == MAX_SMALL);
+const _: () = assert!(SIZES[DIRECT_MAX_CLASS] == DIRECT_MAX);
+const _: () = assert!(SIZES[MAX_SINGLE_SLOT_CLASS] * MIN_BLOCKS_PER_PAGE <= SLOT_SIZE);
+const _: () = assert!(SIZES[MAX_SINGLE_SLOT_CLASS + 1] * MIN_BLOCKS_PER_PAGE > SLOT_SIZE);
+
+/// Inclusive range `(lo, hi)` of indices in `direct[0..DIRECT_SLOTS]` that map
+/// to class `c` (`c <= DIRECT_MAX_CLASS`). Index `0` aliases class `0` so
+/// `(size + 15) >> 4` works for `size == 0` too.
+#[inline(always)]
+pub(crate) const fn direct_range(c: usize) -> (usize, usize) {
+    if c == 0 {
+        (0, 1)
+    } else {
+        (SIZES[c - 1] / 16 + 1, SIZES[c] / 16)
+    }
+}
 
 /// Block size of class `c`.
 #[inline(always)]
@@ -53,7 +88,7 @@ pub(crate) fn size_of(c: usize) -> usize {
 pub(crate) fn class_of(size: usize) -> usize {
     debug_assert!((1..=MAX_SMALL).contains(&size));
     if size <= 128 {
-        size.div_ceil(16) - 1
+        (size - 1) >> 4
     } else {
         let s = size - 1;
         let k = (usize::BITS - 1 - s.leading_zeros()) as usize;
@@ -89,7 +124,22 @@ fn aligned_class(size: usize, align: usize) -> Option<usize> {
     (class_of(size)..NUM_CLASSES).find(|&c| SIZES[c].is_multiple_of(align))
 }
 
-/// Number of 64 KiB slots a page of class `c` spans.
+/// Whether `layout` (nonzero size) is served as a medium single-block span in a
+/// 1 MiB segment rather than a shared-arena or OS large mapping.
+#[inline(always)]
+pub(crate) fn is_medium(layout: Layout) -> bool {
+    let size = layout.size();
+    size > MAX_SMALL && size <= MAX_MEDIUM && layout.align() <= SLOT_SIZE
+}
+
+/// Number of 16 KiB slots needed for a medium span of `size` bytes (`9..=32`).
+#[inline(always)]
+pub(crate) fn medium_slots(size: usize) -> usize {
+    debug_assert!(size > MAX_SMALL && size <= MAX_MEDIUM);
+    size.div_ceil(SLOT_SIZE)
+}
+
+/// Number of 16 KiB slots a page of class `c` spans.
 pub(crate) fn span_slots(c: usize) -> usize {
     (size_of(c) * MIN_BLOCKS_PER_PAGE)
         .div_ceil(SLOT_SIZE)
@@ -131,7 +181,7 @@ mod tests {
 
     #[test]
     fn aligned_classes_are_aligned_and_minimal() {
-        for align in [32, 64, 128, 4096, 65536] {
+        for align in [32, 64, 128, 4096, SLOT_SIZE] {
             for size in [1, 17, 100, 1000, 5000, 70_000, MAX_SMALL] {
                 let l = Layout::from_size_align(size, align).unwrap();
                 match class_for(l) {
@@ -148,9 +198,27 @@ mod tests {
     }
 
     #[test]
+    fn direct_ranges_partition_direct_slots() {
+        let mut table = [usize::MAX; DIRECT_SLOTS];
+        for c in 0..=DIRECT_MAX_CLASS {
+            let (lo, hi) = direct_range(c);
+            assert!(lo <= hi && hi < DIRECT_SLOTS);
+            for slot in &mut table[lo..=hi] {
+                assert_eq!(*slot, usize::MAX, "overlapping direct range");
+                *slot = c;
+            }
+        }
+        assert_eq!(table[0], 0);
+        for size in 1..=DIRECT_MAX {
+            let idx = (size + 15) >> 4;
+            assert_eq!(table[idx], class_of(size), "size {size}");
+        }
+    }
+
+    #[test]
     fn pages_hold_enough_blocks() {
         for c in 0..NUM_CLASSES {
-            assert!(span_slots(c) <= 16);
+            assert!(span_slots(c) <= 32);
             assert!(capacity(c) >= 1);
             if span_slots(c) > 1 {
                 assert!(capacity(c) >= MIN_BLOCKS_PER_PAGE);

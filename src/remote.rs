@@ -102,7 +102,8 @@ impl Remote {
         self.inbox.swap(ptr::null_mut(), SeqCst)
     }
 
-    /// Whether anything is waiting, without taking it.
+    /// Whether anything is waiting, without taking it (relaxed hint).
+    #[cfg_attr(loom, allow(dead_code))]
     pub(crate) fn has_mail(&self) -> bool {
         !self.inbox.load(Relaxed).is_null()
     }
@@ -272,11 +273,13 @@ impl PoolGuard<'_> {
     }
 
     /// Some parked remote, left in the pool.
+    #[cfg_attr(loom, allow(dead_code))]
     pub(crate) fn first(&self) -> Option<*mut Remote> {
         (!self.list().head.is_null()).then_some(self.list().head)
     }
 
     /// Whether `r` is in the pool (still parked).
+    #[cfg(test)]
     pub(crate) fn contains(&self, r: *mut Remote) -> bool {
         let mut p = self.list().head;
         while !p.is_null() {
@@ -293,6 +296,7 @@ impl PoolGuard<'_> {
 /// How batches travel between heaps: the default is the inbox above; a
 /// runtime with its own channels between threads (glommio) can carry them
 /// instead. Not public yet.
+#[cfg_attr(loom, allow(dead_code))]
 pub(crate) trait Transport {
     /// Sends a batch; returns whether `dest` was parked right after (see
     /// [`Remote::push`]).
@@ -305,6 +309,7 @@ pub(crate) trait Transport {
 }
 
 /// The lock-free stack inbox of [`Remote`].
+#[cfg_attr(loom, allow(dead_code))]
 pub(crate) struct StackTransport;
 
 impl Transport for StackTransport {
@@ -320,6 +325,7 @@ impl Transport for StackTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(loom))]
     use std::collections::BTreeSet;
 
     /// A test message: a boxed node whose first field is the link word.
@@ -614,6 +620,81 @@ mod tests {
                 adopter.into_iter().chain(sender).chain(later).collect(),
                 &[5],
             );
+        });
+    }
+
+    /// Models Wave 4 `exit_thread` (unlocked pre-drain -> park -> `SeqCst`
+    /// `take_all` swap -> detach-drain loop) racing two senders that use
+    /// unlocked detach-drain (`pop_where` -> drain unlocked -> re-park ->
+    /// `SeqCst` `take_all` swap).
+    #[cfg(loom)]
+    #[test]
+    fn loom_pre_drain_and_detach_drain_versus_two_senders() {
+        loom::model(|| {
+            let r = loom::sync::Arc::new(Shared(Remote::new()));
+            let pool = loom::sync::Arc::new(Pool::new());
+            let rp = (&raw const r.0).cast_mut();
+
+            fn park_and_drain(r: &Remote, pool: &Pool, rp: *mut Remote) -> Vec<usize> {
+                let mut out = Vec::new();
+                let mut pending: Msg = ptr::null_mut();
+                loop {
+                    if !pending.is_null() {
+                        out.extend(drained(pending));
+                    }
+                    out.extend(drained(r.take_all()));
+                    let mut g = pool.lock();
+                    // SAFETY: `r` outlives the model run.
+                    unsafe { g.park(rp) };
+                    let mail = r.take_all();
+                    if mail.is_null() {
+                        return out;
+                    }
+                    // Mail arrived while we were ACTIVE: stash it, detach under
+                    // the same lock guard, and drain unlocked on the next pass.
+                    let popped = g.pop_where(|x| x == rp).is_some();
+                    assert!(popped);
+                    pending = mail;
+                }
+            }
+
+            let owner = {
+                let (r, pool) = (r.clone(), pool.clone());
+                let rp = rp as usize;
+                loom::thread::spawn(move || park_and_drain(&r.0, &pool, rp as *mut Remote))
+            };
+
+            let senders: Vec<_> = [[1], [2]]
+                .into_iter()
+                .map(|ids| {
+                    let (r, pool) = (r.clone(), pool.clone());
+                    let rp = rp as usize;
+                    loom::thread::spawn(move || {
+                        let (h, t) = batch(ids);
+                        // SAFETY: fresh batch.
+                        if unsafe { r.0.push::<NodeLink>(h, t) } {
+                            let rp = rp as *mut Remote;
+                            if pool.lock().pop_where(|x| x == rp).is_some() {
+                                park_and_drain(&r.0, &pool, rp)
+                            } else {
+                                Vec::new()
+                            }
+                        } else {
+                            Vec::new()
+                        }
+                    })
+                })
+                .collect();
+
+            let mut all = owner.join().unwrap();
+            for s in senders {
+                all.extend(s.join().unwrap());
+            }
+            assert!(
+                r.0.take_all().is_null(),
+                "a batch was lost: nobody drained it"
+            );
+            assert_each_once(all, &[1, 2]);
         });
     }
 }

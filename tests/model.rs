@@ -450,9 +450,9 @@ fn maintain_purges_idle_memory() {
         // SAFETY: allocated above with `l`.
         unsafe { heap.deallocate(b, l) };
     }
-    // Blocks sharing a 64 KiB slot with a kept block stay resident; the
+    // Blocks sharing a 16 KiB slot with a kept block stay resident; the
     // others are in pages that emptied. (4 KiB blocks: one-slot pages.)
-    let slot = |b: &NonNull<u8>| b.addr().get() >> 16;
+    let slot = |b: &NonNull<u8>| b.addr().get() >> 14;
     let pinned: std::collections::HashSet<_> = keep.iter().map(|(_, b)| slot(b)).collect();
     let free: Vec<_> = free
         .into_iter()
@@ -464,8 +464,8 @@ fn maintain_purges_idle_memory() {
         before > free.len() / 2,
         "freed memory is still resident: {before}"
     );
-    for _ in 0..4 {
-        std::thread::sleep(std::time::Duration::from_millis(25));
+    for _ in 0..3 {
+        std::thread::sleep(std::time::Duration::from_millis(260));
         heap.maintain();
     }
     let after = resident(&free);
