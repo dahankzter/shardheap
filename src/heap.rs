@@ -238,7 +238,7 @@ unsafe fn pop_or_bump_zero_info(page: *mut Page) -> Option<(NonNull<u8>, bool)> 
     }
 }
 
-/// Starts loading the line at `p` for writing (used when draining carrier
+/// Starts loading the line at `p` for writing (used when draining `RemoteBatch`
 /// messages so cross-L3 misses overlap). Never faults.
 #[inline(always)]
 fn prefetch(p: *const u8) {
@@ -283,44 +283,55 @@ pub(crate) fn own_small(p: *mut u8) -> *mut u8 {
 /// Blocks are 16-aligned, so the bit is free.
 pub(crate) const GROUP_MSG: usize = 2;
 
-/// Tag bit of a carrier message: a small block holding a list of other small
-/// blocks of the same heap, sent as one. The sender writes only the carrier;
-/// the listed blocks' lines stay where they are until their owner reuses them.
-pub(crate) const CARRIER_MSG: usize = 4;
+/// Tag bit of an out-of-band remote-free batch slab (`RemoteBatch`).
+/// Slabs are 64-byte (OS-page) aligned, so the bit is free.
+pub(crate) const BATCH_MSG: usize = 4;
 
 /// Tag bits a message may carry.
-const MSG_TAGS: usize = LARGE_MSG | GROUP_MSG | CARRIER_MSG;
+const MSG_TAGS: usize = LARGE_MSG | GROUP_MSG | BATCH_MSG;
 
-/// Words of a carrier before its list: the link, the count.
-const CARRIER_HEADER: usize = 2;
+/// Maximum small-block pointers held by one [`RemoteBatch`] slab (`4096 B` total = 1 OS page).
+pub(crate) const REMOTE_BATCH_CAP: usize = 510;
 
-/// How many blocks a carrier of `bytes` bytes (at most its block size) lists.
-#[inline(always)]
-pub(crate) fn carrier_capacity(bytes: usize) -> usize {
-    (bytes / size_of::<usize>()).saturating_sub(CARRIER_HEADER)
+/// Out-of-band pointer array carrying remote-freed small blocks to their owner
+/// without writing into any freed block's cache line on the freeing thread.
+///
+/// `next` sits at offset 0 so [`MsgLink`] links `BATCH_MSG`-tagged slabs
+/// uniformly alongside `small_msg` and `group_msg`, and so [`crate::cache`]
+/// can chain free slabs through the same word.
+#[repr(C, align(64))]
+pub(crate) struct RemoteBatch {
+    /// Next message in a `Remote` inbox, `BatchCache` slot, or slab pool free list.
+    pub(crate) next: Msg,
+    /// Number of valid block pointers written to `ptrs[..count]`.
+    pub(crate) count: usize,
+    /// Freed small-block pointers belonging to the destination heap.
+    pub(crate) ptrs: [*mut u8; REMOTE_BATCH_CAP],
 }
 
-/// The `i`th entry of the list in carrier `c`.
+const _: () = assert!(core::mem::size_of::<RemoteBatch>() == PAGE);
+const _: () = assert!(core::mem::offset_of!(RemoteBatch, next) == 0);
+
+/// Tags `b` as a `BATCH_MSG` for transmission through a `Remote` inbox.
 ///
 /// # Safety
-/// `c` is a small block owned by the caller, with `i < carrier_capacity` of
-/// its size.
+/// `b` is a live `RemoteBatch` slab owned by the caller with `1 <= (*b).count <= REMOTE_BATCH_CAP`.
 #[inline(always)]
-pub(crate) unsafe fn carrier_slot(c: *mut u8, i: usize) -> *mut *mut u8 {
-    // SAFETY: caller's contract: inside the block.
-    unsafe { c.cast::<*mut u8>().add(CARRIER_HEADER + i) }
+pub(crate) unsafe fn batch_msg(b: *mut RemoteBatch) -> Msg {
+    b.cast::<u8>().map_addr(|a| a | BATCH_MSG)
 }
 
-/// The message for carrier `c` listing `count` blocks (`carrier_slot`): small,
-/// untagged messages for blocks of the heap that owns `c`.
-///
-/// # Safety
-/// As `carrier_slot`; entries `0..count` are written.
-#[inline]
-pub(crate) unsafe fn carrier_msg(c: *mut u8, count: usize) -> Msg {
-    // SAFETY: caller's contract: the count word is inside the block.
-    unsafe { *c.cast::<usize>().add(1) = count };
-    c.map_addr(|a| a | CARRIER_MSG)
+/// Whether `m` is an out-of-band [`RemoteBatch`] message.
+#[inline(always)]
+#[cfg_attr(loom, allow(dead_code))]
+pub(crate) fn is_batch_msg(m: Msg) -> bool {
+    m.addr() & BATCH_MSG != 0
+}
+
+/// Strips the [`BATCH_MSG`] tag bit from `m`.
+#[inline(always)]
+pub(crate) fn untag_batch_msg(m: Msg) -> *mut RemoteBatch {
+    m.map_addr(|a| a & !BATCH_MSG).cast()
 }
 
 /// The batching key of a small message: blocks with equal keys lie in one
@@ -1640,7 +1651,7 @@ impl Inner {
         this: *mut Inner,
         p: *mut u8,
         layout: Layout,
-        foreign: impl FnOnce(*mut (), Msg),
+        foreign: extern "C" fn(*mut (), Msg, usize),
     ) {
         let size = layout.size();
         if size == 0 {
@@ -1655,7 +1666,7 @@ impl Inner {
                 let seg = segment::segment_of(p);
                 let owner = (*seg).owner;
                 if owner != this.cast() {
-                    return foreign(owner, small_msg(p));
+                    return foreign(owner, small_msg(p), size);
                 }
                 let page = segment::page_of(seg, p);
                 #[cfg(debug_assertions)]
@@ -1674,7 +1685,8 @@ impl Inner {
             let h = shard_large_header(p);
             let owner = (*h).real_owner;
             if owner != this.cast() {
-                return foreign(owner, large_header_msg(h));
+                let bytes = (*h).map_size - (*h).data_off;
+                return foreign(owner, large_header_msg(h), bytes);
             }
             (*this).free_large_header(h);
         }
@@ -1764,8 +1776,8 @@ impl Inner {
                 self.free_large_header(m.map_addr(|a| a & !LARGE_MSG).cast());
             } else if m.addr() & GROUP_MSG != 0 {
                 self.free_group(m.map_addr(|a| a & !GROUP_MSG));
-            } else if m.addr() & CARRIER_MSG != 0 {
-                self.free_carrier(m.map_addr(|a| a & !CARRIER_MSG));
+            } else if m.addr() & BATCH_MSG != 0 {
+                self.free_remote_batch(untag_batch_msg(m));
             } else {
                 let page = segment::page_of(segment::segment_of(m), m);
                 self.free_block(page, m);
@@ -1773,25 +1785,74 @@ impl Inner {
         }
     }
 
-    /// Frees a carrier (`carrier_msg`): every block it lists, then itself. The
-    /// listed blocks' lines are requested all at once first, so their misses
-    /// overlap.
+    /// Frees every small block listed in an out-of-band [`RemoteBatch`] using
+    /// same-page coalescing and 8-ahead `prefetchw`, so consecutive pointers
+    /// from one page perform only one `Page::free` splice and one `Page::used`
+    /// update per page run.
+    ///
+    /// Does not recycle `batch` itself: callers in [`crate::shard`] return the
+    /// slab to the draining thread's local batch cache / `BATCH_POOL`.
     ///
     /// # Safety
-    /// As `free_msg`; `c` is an untagged carrier message.
-    unsafe fn free_carrier(&mut self, c: *mut u8) {
-        // SAFETY: caller's contract: `c` lists `count` live blocks of this
-        // heap; the list is read before `c` itself is freed.
+    /// `batch` is a live [`RemoteBatch`] owned exclusively by this thread,
+    /// with `1 <= (*batch).count <= REMOTE_BATCH_CAP`, whose `ptrs[..count]`
+    /// are live small blocks of this heap.
+    pub(crate) unsafe fn free_remote_batch(&mut self, batch: *mut RemoteBatch) {
+        // SAFETY: caller's contract.
         unsafe {
-            let count = *c.cast::<usize>().add(1);
-            for i in 0..count {
-                prefetch(*carrier_slot(c, i));
+            let count = (*batch).count;
+            debug_assert!(count > 0 && count <= REMOTE_BATCH_CAP);
+            let ptrs = (*batch).ptrs.as_ptr();
+            const PREFETCH_DIST: usize = 8;
+            let pre = count.min(PREFETCH_DIST + 1);
+            for i in 0..pre {
+                prefetch(*ptrs.add(i));
             }
-            for i in 0..count {
-                let p = *carrier_slot(c, i);
-                self.free_block(segment::page_of(segment::segment_of(p), p), p);
+            let p0 = *ptrs;
+            let mut cur_page = segment::page_of(segment::segment_of(p0), p0);
+            let mut cur_first = p0.cast::<Block>();
+            let mut cur_head = cur_first;
+            let mut cur_count: i32 = 1;
+            for i in 1..count {
+                if i + PREFETCH_DIST < count {
+                    prefetch(*ptrs.add(i + PREFETCH_DIST));
+                }
+                let p = *ptrs.add(i);
+                let page = segment::page_of(segment::segment_of(p), p);
+                if page == cur_page {
+                    let b = p.cast::<Block>();
+                    (*b).next = cur_head;
+                    cur_head = b;
+                    cur_count += 1;
+                } else {
+                    (*cur_first).next = (*cur_page).free;
+                    (*cur_page).free = cur_head;
+                    debug_assert!(
+                        (*cur_page).used_count() as i32 >= cur_count,
+                        "double free in remote batch"
+                    );
+                    let used = (*cur_page).used.wrapping_sub(cur_count);
+                    (*cur_page).used = used;
+                    if used < 0 {
+                        self.free_small_slow(cur_page);
+                    }
+                    cur_page = page;
+                    cur_first = p.cast::<Block>();
+                    cur_head = cur_first;
+                    cur_count = 1;
+                }
             }
-            self.free_block(segment::page_of(segment::segment_of(c), c), c);
+            (*cur_first).next = (*cur_page).free;
+            (*cur_page).free = cur_head;
+            debug_assert!(
+                (*cur_page).used_count() as i32 >= cur_count,
+                "double free in remote batch"
+            );
+            let used = (*cur_page).used.wrapping_sub(cur_count);
+            (*cur_page).used = used;
+            if used < 0 {
+                self.free_small_slow(cur_page);
+            }
         }
     }
 
@@ -1828,6 +1889,7 @@ impl Inner {
     ///
     /// # Safety
     /// Every message of the list is as for `free_msg`.
+    #[cfg(test)]
     pub(crate) unsafe fn free_msgs(&mut self, mut m: Msg, limit: usize) -> Msg {
         let mut n = 0;
         while !m.is_null() && n < limit {
@@ -3234,9 +3296,10 @@ mod tests {
             unsafe {
                 let q = (*this).resize(p.as_ptr(), l, big).unwrap();
                 assert_eq!(owner_of(&heap, q.cast(), big), this.cast());
-                Inner::dealloc_owned(this, q.as_ptr().cast(), big, |_, _| {
-                    panic!("an own block is not foreign")
-                });
+                extern "C" fn unexpected(_: *mut (), _: Msg, _: usize) {
+                    panic!("an own block is not foreign");
+                }
+                Inner::dealloc_owned(this, q.as_ptr().cast(), big, unexpected);
             }
         }
         assert_eq!(heap.stats().allocated_bytes, 0);
@@ -3597,21 +3660,26 @@ mod tests {
         }
         assert_eq!(heap.stats().allocated_bytes, 0);
 
-        // Carrier listing every other block of a full 1024-byte page (first page = 16 blocks).
+        // Out-of-band RemoteBatch freeing every block of a sleeping full 1024-byte page
+        // in one coalesced run (page wakes directly to live == 0 and retires/releases).
         let heap = LocalHeap::new();
         let l1k = Layout::new::<[u8; 1024]>();
         let cap1k = class::capacity(class::class_of(1024));
         let blocks1k: Vec<*mut u8> = (0..cap1k)
             .map(|_| heap.allocate(l1k).unwrap().cast::<u8>().as_ptr())
             .collect();
-        let keep1k = heap.allocate(l1k).unwrap().cast::<u8>(); // unlinks page 1
-        // SAFETY: carrier fits cap1k - 1 entries (15 <= 126).
+        let keep1k = heap.allocate(l1k).unwrap().cast::<u8>(); // unlinks sleeping full page 1
+        let mut batch = Box::new(RemoteBatch {
+            next: ptr::null_mut(),
+            count: cap1k,
+            ptrs: [ptr::null_mut(); REMOTE_BATCH_CAP],
+        });
+        for (i, &p) in blocks1k.iter().enumerate() {
+            batch.ptrs[i] = p;
+        }
+        // SAFETY: `batch` lists all `cap1k` live blocks of page 1 of `heap`.
         unsafe {
-            let c = blocks1k[0];
-            for (i, &p) in blocks1k[1..].iter().enumerate() {
-                *carrier_slot(c, i) = p;
-            }
-            let m = carrier_msg(c, cap1k - 1);
+            let m = batch_msg(&raw mut *batch);
             <MsgLink as crate::remote::Link>::set_next(m, ptr::null_mut());
             assert!(heap.inner().free_msgs(m, 1).is_null());
             heap.deallocate(keep1k, l1k);
@@ -3715,42 +3783,88 @@ mod tests {
     }
 
     #[test]
-    fn a_carrier_message_frees_every_block_it_lists() {
+    fn a_remote_batch_frees_every_block_it_lists() {
         let heap = LocalHeap::new();
-        let l = Layout::new::<[u8; 1024]>();
-        let keep = heap.allocate(l).unwrap(); // keeps the page in use
-        let c = heap.allocate(l).unwrap().cast::<u8>().as_ptr();
-        let listed: Vec<*mut u8> = (0..8)
-            .map(|_| heap.allocate(l).unwrap().cast::<u8>().as_ptr())
+        let l64 = Layout::new::<[u8; 64]>();
+        let l1k = Layout::new::<[u8; 1024]>();
+        let keep64 = heap.allocate(l64).unwrap();
+        let keep1k = heap.allocate(l1k).unwrap();
+        // Interleave blocks from two classes/pages + same-page runs + non-adjacent
+        // revisit of the first page (A-run, B-run, A-run) to test `free_remote_batch`
+        // coalescing and page-switch flushing.
+        let a1: Vec<*mut u8> = (0..6)
+            .map(|_| heap.allocate(l64).unwrap().cast::<u8>().as_ptr())
             .collect();
-        assert!(carrier_capacity(l.size()) >= listed.len());
-        // SAFETY: the blocks are live blocks of this heap, owned here; `c`
-        // has room for the list.
+        let b1: Vec<*mut u8> = (0..5)
+            .map(|_| heap.allocate(l1k).unwrap().cast::<u8>().as_ptr())
+            .collect();
+        let a2: Vec<*mut u8> = (0..4)
+            .map(|_| heap.allocate(l64).unwrap().cast::<u8>().as_ptr())
+            .collect();
+        let mut batch = Box::new(RemoteBatch {
+            next: ptr::null_mut(),
+            count: a1.len() + b1.len() + a2.len(),
+            ptrs: [ptr::null_mut(); REMOTE_BATCH_CAP],
+        });
+        for (idx, &p) in a1.iter().chain(b1.iter()).chain(a2.iter()).enumerate() {
+            batch.ptrs[idx] = p;
+        }
+        // SAFETY: all listed blocks are live blocks of `heap`.
         unsafe {
-            for (i, &p) in listed.iter().enumerate() {
-                *carrier_slot(c, i) = p;
-            }
-            let m = carrier_msg(c, listed.len());
+            let m = batch_msg(&raw mut *batch);
             <MsgLink as crate::remote::Link>::set_next(m, ptr::null_mut());
             assert!(heap.inner().free_msgs(m, 1).is_null(), "one message");
         }
-        assert_eq!(heap.stats().allocated_bytes, l.size());
-        let mut again: Vec<*mut u8> = (0..9)
-            .map(|_| heap.allocate(l).unwrap().cast::<u8>().as_ptr())
+        assert_eq!(heap.stats().allocated_bytes, l64.size() + l1k.size());
+        let mut again64: Vec<*mut u8> = (0..(a1.len() + a2.len()))
+            .map(|_| heap.allocate(l64).unwrap().cast::<u8>().as_ptr())
             .collect();
-        let mut want = listed.clone();
-        want.push(c);
-        again.sort();
-        want.sort();
-        assert_eq!(again, want, "the carrier and its listed blocks are reused");
-        // SAFETY: allocated above with `l`.
+        let mut want64: Vec<*mut u8> = a1.iter().chain(a2.iter()).copied().collect();
+        again64.sort();
+        want64.sort();
+        assert_eq!(again64, want64, "all 64 B batch blocks are reused");
+        let mut again1k: Vec<*mut u8> = (0..b1.len())
+            .map(|_| heap.allocate(l1k).unwrap().cast::<u8>().as_ptr())
+            .collect();
+        let mut want1k = b1.clone();
+        again1k.sort();
+        want1k.sort();
+        assert_eq!(again1k, want1k, "all 1 KiB batch blocks are reused");
+        // Test waking a sleeping full 64 B page partially (above sleep_wake threshold)
+        // via a mixed RemoteBatch.
+        let cap64 = class::capacity(class::class_of(64));
+        // SAFETY: free previously allocated blocks first so page 1 fills cleanly.
         unsafe {
-            for b in again {
-                heap.deallocate(NonNull::new(b).unwrap(), l);
+            for b in again64 {
+                heap.deallocate(NonNull::new(b).unwrap(), l64);
             }
-            heap.deallocate(keep.cast(), l);
+            for b in again1k {
+                heap.deallocate(NonNull::new(b).unwrap(), l1k);
+            }
+            heap.deallocate(keep64.cast(), l64);
+            heap.deallocate(keep1k.cast(), l1k);
         }
         assert_eq!(heap.stats().allocated_bytes, 0);
+
+        let heap2 = LocalHeap::new();
+        let full64: Vec<*mut u8> = (0..cap64)
+            .map(|_| heap2.allocate(l64).unwrap().cast::<u8>().as_ptr())
+            .collect();
+        let trigger = heap2.allocate(l64).unwrap().cast::<u8>(); // sleeps full page 1
+        // Free 40 blocks (> sleep_wake = 32) in one RemoteBatch -> wakes page 1 cleanly.
+        batch.count = 40;
+        for (i, &p) in full64[..40].iter().enumerate() {
+            batch.ptrs[i] = p;
+        }
+        // SAFETY: `full64[..40]` are live blocks of `heap2`.
+        unsafe {
+            heap2.inner().free_remote_batch(&raw mut *batch);
+            for &p in &full64[40..] {
+                heap2.deallocate(NonNull::new(p).unwrap(), l64);
+            }
+            heap2.deallocate(trigger, l64);
+        }
+        assert_eq!(heap2.stats().allocated_bytes, 0);
     }
 
     #[test]

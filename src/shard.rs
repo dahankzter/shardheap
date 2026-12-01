@@ -17,9 +17,118 @@ use core::ptr::{self, NonNull};
 use core::sync::atomic::Ordering::Relaxed;
 use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
-use crate::heap::{self, HugePages, Inner, MsgLink, Stats};
+use crate::heap::{self, HugePages, Inner, MsgLink, RemoteBatch, Stats};
 use crate::os::{self, PAGE};
 use crate::remote::{Msg, Pool, Remote, StackTransport, Transport};
+
+/// Per-thread cache of free [`RemoteBatch`] slabs (bulk refilled/returned from
+/// [`crate::cache`] to avoid per-slab shard lock traffic). Owner-thread only.
+struct LocalBatches {
+    head: *mut RemoteBatch,
+    count: usize,
+}
+
+impl LocalBatches {
+    const fn new() -> Self {
+        LocalBatches {
+            head: ptr::null_mut(),
+            count: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn pop(&mut self, hint: usize) -> *mut RemoteBatch {
+        if !self.head.is_null() {
+            let b = self.head;
+            // SAFETY: slabs in `self.head` are live and exclusively owned here.
+            self.head = unsafe { (*b).next.cast() };
+            self.count -= 1;
+            return b;
+        }
+        self.refill(hint)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn refill(&mut self, hint: usize) -> *mut RemoteBatch {
+        let (head, taken) = crate::cache::pop_batch_bulk(hint, crate::cache::BATCH_BULK);
+        if taken == 0 {
+            return ptr::null_mut();
+        }
+        // SAFETY: `head` heads a valid chain of `taken >= 1` slabs.
+        self.head = unsafe { (*head).next.cast() };
+        self.count = taken - 1;
+        head
+    }
+
+    #[inline(always)]
+    fn push(&mut self, b: *mut RemoteBatch, hint: usize) {
+        // SAFETY: `b` is a live slab exclusively owned here.
+        unsafe { (*b).next = self.head.cast() };
+        self.head = b;
+        self.count += 1;
+        if self.count >= crate::cache::LOCAL_BATCH_CAP {
+            self.spill_bulk(hint);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn spill_bulk(&mut self, hint: usize) {
+        let want = crate::cache::BATCH_BULK.min(self.count);
+        if want == 0 {
+            return;
+        }
+        let head = self.head;
+        let mut tail = head;
+        // SAFETY: `self.head` holds at least `want` live slabs.
+        unsafe {
+            for _ in 1..want {
+                tail = (*tail).next.cast();
+            }
+            self.head = (*tail).next.cast();
+            (*tail).next = ptr::null_mut();
+            self.count -= want;
+            crate::cache::push_batch_bulk(hint, head, tail, want);
+        }
+    }
+
+    /// Detaches the entire cached slab chain without taking any locks.
+    fn detach_all(&mut self) -> (*mut RemoteBatch, *mut RemoteBatch, usize) {
+        let count = self.count;
+        if count == 0 {
+            debug_assert!(self.head.is_null());
+            return (ptr::null_mut(), ptr::null_mut(), 0);
+        }
+        let head = self.head;
+        let mut tail = head;
+        // SAFETY: `self.head` holds `count` live slabs.
+        unsafe {
+            while !(*tail).next.is_null() {
+                tail = (*tail).next.cast();
+            }
+        }
+        self.head = ptr::null_mut();
+        self.count = 0;
+        (head, tail, count)
+    }
+
+    /// Returns all cached slabs to `BATCH_POOL` (must be called unlocked).
+    fn release_all(&mut self, hint: usize) {
+        let (head, tail, count) = self.detach_all();
+        if count > 0 {
+            // SAFETY: valid chain of `count` slabs from `BATCH_POOL`.
+            unsafe { crate::cache::push_batch_bulk(hint, head, tail, count) };
+        }
+    }
+}
+
+/// Shard hint into `BATCH_POOL` derived from a record's 16 KiB-spaced address.
+#[inline(always)]
+fn shard_hint(r: *mut Record) -> usize {
+    let x = r.addr() >> 14;
+    x ^ (x >> 5)
+}
 
 /// A thread's heap, at an address that stays valid for the life of the process.
 /// `repr(C)` with the heap first, so a record's address is its heap's address
@@ -36,6 +145,9 @@ pub(crate) struct Record {
     /// Messages taken from the inbox but not freed yet (bounded drains).
     /// Owner-thread only.
     remainder: Cell<Msg>,
+    /// Free `RemoteBatch` slabs cached locally for reuse or bulk return.
+    /// Owner-thread only.
+    local_batches: UnsafeCell<LocalBatches>,
     /// Next record in `RECORDS`.
     next: *mut Record,
     /// Parked, empty, and counted in `WARM`: it kept memory for the thread
@@ -50,6 +162,7 @@ impl Record {
             remote: Remote::new(),
             batch: UnsafeCell::new(BatchCache::new()),
             remainder: Cell::new(ptr::null_mut()),
+            local_batches: UnsafeCell::new(LocalBatches::new()),
             next: ptr::null_mut(),
             warm: Cell::new(false),
         }
@@ -58,17 +171,21 @@ impl Record {
 
 /// Direct-mapped destinations a thread batches remote frees for at once.
 const BATCH_SLOTS: usize = 128;
-/// Per-slot byte budget (in 16-byte units: 128 KiB) before flushing that slot.
-const SLOT_FLUSH_UNITS: u16 = ((128usize << 10) >> 4) as u16;
+/// Per-slot byte budget in 16-byte units (`510 * 16 = 8160` = `127.5 KiB`):
+/// exact multiple of one full `RemoteBatch` (`510` ptrs) for every power-of-two
+/// small size `16..=256 B`, avoiding tiny trailing partial slabs on flush.
+const SLOT_FLUSH_UNITS: u16 = 8160;
 /// Total remote-free budget across all slots (in 16-byte units: 512 KiB).
 const BATCH_BUDGET_UNITS: usize = (512usize << 10) >> 4;
+/// Maximum simultaneously open out-of-band `RemoteBatch` slabs per thread
+/// (bounds 64x64 all-to-all open slab RSS to <= 2 MiB; overflow falls back
+/// cleanly to `group_msg`).
+const MAX_OPEN_BATCHES: u16 = 8;
 
-const _: () = assert!(SLOT_FLUSH_UNITS == 8192);
+const _: () = assert!(SLOT_FLUSH_UNITS == (heap::REMOTE_BATCH_CAP * 16) as u16);
 const _: () = assert!(BATCH_BUDGET_UNITS == 32768);
-/// Blocks of at least this many bytes (up to `MAX_SMALL`) travel listed in a
-/// carrier block (`heap::carrier_msg`); smaller ones in group messages.
-const CARRIER_MIN: usize = 256;
-/// Messages a slow-path drain frees at most; the rest waits for the next one.
+/// Message-weight budget a slow-path drain processes at most (`RemoteBatch` =
+/// `1 + (count >> 5)`, other messages = 1); the rest waits in `remainder`.
 const DRAIN_LIMIT: usize = 256;
 
 #[repr(C, align(64))]
@@ -79,20 +196,20 @@ struct Slot {
     /// Messages ready to send, newest first.
     head: Msg,
     tail: Msg,
-    /// The open group: small blocks of one page (`group_key`), chained from
-    /// `first` to `last`, `count` of them (0: none open).
+    /// Fallback open group: small blocks of one page (`group_key`), chained from
+    /// `first` to `last`, `count` of them (0: none open). Used only when
+    /// `MAX_OPEN_BATCHES` is reached or `BATCH_POOL` is empty at `MAX_SLABS`.
     first: *mut u8,
     last: *mut u8,
-    /// The open carrier (null: none).
-    carrier: *mut u8,
-    /// `group_key` of the open group.
+    /// Open out-of-band `RemoteBatch` slab (null: none open).
+    batch: *mut RemoteBatch,
+    /// `group_key` of the open fallback group.
     key: usize,
-    /// Blocks in the open group (<= 4096).
+    /// Blocks in the open fallback group (<= 4096).
     count: u16,
-    /// Entries written into the open carrier.
-    listed: u16,
-    /// Capacity of the open carrier.
-    room: u16,
+    /// Entries written into `batch` (`1..=REMOTE_BATCH_CAP` when `!batch.is_null()`).
+    batch_len: u16,
+    _pad: u16,
     /// Buffered size of this slot in 16-byte units (saturating).
     units: u16,
 }
@@ -105,11 +222,11 @@ const NO_SLOT: Slot = Slot {
     tail: ptr::null_mut(),
     first: ptr::null_mut(),
     last: ptr::null_mut(),
-    carrier: ptr::null_mut(),
+    batch: ptr::null_mut(),
     key: 0,
     count: 0,
-    listed: 0,
-    room: 0,
+    batch_len: 0,
+    _pad: 0,
     units: 0,
 };
 
@@ -127,74 +244,56 @@ impl Slot {
         self.head = m;
     }
 
-    /// Turns the open group, if any, into one message and queues it.
+    /// Turns the open fallback group, if any, into one message and queues it.
     ///
     /// # Safety
     /// The group's blocks are owned by the caller.
     unsafe fn close(&mut self) {
         if self.count != 0 {
-            // SAFETY: caller's contract; the chain is well formed by `add`.
+            // SAFETY: caller's contract; the chain is well formed by `append_fallback`.
             unsafe { self.push(heap::group_msg(self.first, self.last, self.count as usize)) };
             self.count = 0;
         }
     }
 
-    /// Turns the open carrier, if any, into a message and queues it.
+    /// Turns the open `RemoteBatch`, if any, into a `BATCH_MSG` and queues it.
+    /// Returns `true` if an open batch was closed.
     ///
     /// # Safety
-    /// The carrier and the blocks it lists are owned by the caller.
-    unsafe fn close_carrier(&mut self) {
-        if !self.carrier.is_null() {
-            let m = if self.listed == 0 {
-                self.carrier
-            } else {
-                // SAFETY: caller's contract; `listed` entries are written.
-                unsafe { heap::carrier_msg(self.carrier, self.listed as usize) }
-            };
-            // SAFETY: caller's contract.
-            unsafe { self.push(m) };
-            self.carrier = ptr::null_mut();
-        }
-    }
-
-    /// Lists small block `m` of `bytes` bytes in the open carrier, or makes it
-    /// the carrier.
-    ///
-    /// # Safety
-    /// `m` is a live small block of this slot's destination, owned by the
-    /// caller, of at least `bytes` bytes.
-    unsafe fn carry(&mut self, m: *mut u8, bytes: usize) {
-        // SAFETY: caller's contract; the open carrier has room for entry
-        // `listed`.
-        unsafe {
-            if self.carrier.is_null() {
-                self.carrier = m;
-                self.listed = 0;
-                self.room = heap::carrier_capacity(bytes).min(u16::MAX as usize) as u16;
-                // Written now, not when the carrier is sent (see `add`).
-                *m.cast::<*mut u8>() = ptr::null_mut();
-            } else {
-                *heap::carrier_slot(self.carrier, self.listed as usize) = m;
-                self.listed += 1;
-                if self.listed == self.room {
-                    self.close_carrier();
-                }
+    /// The batch slab and the blocks it lists are owned by the caller.
+    unsafe fn close_batch(&mut self) -> bool {
+        if !self.batch.is_null() {
+            debug_assert!(
+                self.batch_len > 0 && (self.batch_len as usize) <= heap::REMOTE_BATCH_CAP
+            );
+            let b = self.batch;
+            // SAFETY: caller's contract; `batch_len` entries are written.
+            unsafe {
+                (*b).count = self.batch_len as usize;
+                self.push(heap::batch_msg(b));
             }
+            self.batch = ptr::null_mut();
+            self.batch_len = 0;
+            return true;
         }
+        false
     }
 }
 
 /// A thread's outgoing remote frees: direct-mapped 128-slot hash table keyed by
 /// destination heap, with a 128-bit mask of occupied slots so `flush_all` touches
-/// only live destinations. Consecutive frees of one page's small blocks form
-/// one group message (spliced in O(1)); bigger small blocks travel listed in a
-/// carrier so the sender writes one block per carrier instead of each.
+/// only live destinations. Small blocks travel in out-of-band 4 KiB [`RemoteBatch`]
+/// pointer arrays so the freeing thread never dirties the freed objects' cache
+/// lines; overflow past `MAX_OPEN_BATCHES` or `MAX_BATCH_SLABS` falls back
+/// seamlessly to `group_msg`.
 struct BatchCache {
     slots: [Slot; BATCH_SLOTS],
     /// Bit `i` set (`occupied[i >> 6] & (1 << (i & 63))`): `slots[i]` has a live destination.
     occupied: [u64; BATCH_SLOTS / 64],
     /// Total buffered size across all slots, in 16-byte units.
     units: usize,
+    /// Number of slots currently holding an open `RemoteBatch` (`<= MAX_OPEN_BATCHES`).
+    open_batches: u16,
 }
 
 impl BatchCache {
@@ -203,6 +302,7 @@ impl BatchCache {
             slots: [NO_SLOT; BATCH_SLOTS],
             occupied: [0; BATCH_SLOTS / 64],
             units: 0,
+            open_batches: 0,
         }
     }
 
@@ -220,41 +320,12 @@ impl BatchCache {
         (x ^ (x >> 7)) & (BATCH_SLOTS - 1)
     }
 
-    /// Appends message `m` (of a `bytes`-byte block) to already-selected slot
-    /// `i` (whose `dest` already matches `m`'s destination) and returns `0` if
-    /// no flush is needed, `1` if slot `i` hit `SLOT_FLUSH_UNITS`, or `2` if
-    /// total buffered units exceeded `BATCH_BUDGET_UNITS`.
-    ///
-    /// # Safety
-    /// `m` is a live message for a block of `self.slots[i].dest`, owned by the caller.
+    /// Accounts `bytes` in slot `i` and total budget, returning `0` if no flush
+    /// is needed, `1` if slot `i` reached `SLOT_FLUSH_UNITS`, or `2` if total
+    /// buffered units exceeded `BATCH_BUDGET_UNITS`.
     #[inline(always)]
-    unsafe fn append_to_slot(&mut self, i: usize, m: Msg, bytes: usize) -> u8 {
+    fn add_units(&mut self, i: usize, bytes: usize) -> u8 {
         let s = &mut self.slots[i];
-        // SAFETY: caller's contract; a small message is its block, whose first
-        // word is free.
-        unsafe {
-            match heap::group_key(m) {
-                // Medium spans (> MAX_SMALL) travel directly without entering a carrier or group.
-                Some(_) if bytes > crate::class::MAX_SMALL => s.push(m),
-                Some(_) if bytes >= CARRIER_MIN => s.carry(m, bytes),
-                Some(k) if s.count != 0 && s.key == k => {
-                    // Appended: the owner reuses the blocks in the order
-                    // they were freed, as when it freed them one by one.
-                    *s.last.cast::<*mut u8>() = m;
-                    s.last = m;
-                    s.count += 1;
-                }
-                Some(k) => {
-                    s.close();
-                    // Written now, not when the group is sent: the block's
-                    // line is still the owner's, and a store missing on it
-                    // would stall the send's locked compare-and-swap.
-                    *m.cast::<*mut u8>() = ptr::null_mut();
-                    (s.first, s.last, s.key, s.count) = (m, m, k, 1);
-                }
-                None => s.push(m),
-            }
-        }
         let add_u = ((bytes + 15) >> 4).min(u16::MAX as usize) as u16;
         let prev_u = s.units;
         let next_u = prev_u.saturating_add(add_u);
@@ -269,13 +340,116 @@ impl BatchCache {
         }
     }
 
-    /// Adds message `m` (of a `bytes`-byte block) for `dest`; flushes the slot
-    /// (or all slots if over the global budget) when full, returning whether a
-    /// flush happened (so the caller can check its own inbox).
+    /// Appends `m` to slot `i` without using an out-of-band `RemoteBatch`:
+    /// large and medium blocks queue directly, small blocks chain into the
+    /// fallback `group_msg`.
+    ///
+    /// # Safety
+    /// `m` is a live message for a block of `self.slots[i].dest`, owned by the caller.
+    unsafe fn append_fallback(&mut self, i: usize, m: Msg, bytes: usize) -> u8 {
+        let s = &mut self.slots[i];
+        // SAFETY: caller's contract.
+        unsafe {
+            match heap::group_key(m) {
+                Some(_) if bytes > crate::class::MAX_SMALL => s.push(m),
+                Some(k) if s.count != 0 && s.key == k => {
+                    *s.last.cast::<*mut u8>() = m;
+                    s.last = m;
+                    s.count += 1;
+                }
+                Some(k) => {
+                    s.close();
+                    *m.cast::<*mut u8>() = ptr::null_mut();
+                    (s.first, s.last, s.key, s.count) = (m, m, k, 1);
+                }
+                None => s.push(m),
+            }
+        }
+        self.add_units(i, bytes)
+    }
+
+    /// Flushes the fullest open `RemoteBatch` slot other than `except` to free
+    /// an open-batch budget slot without falling back to intrusive `group_msg`.
+    ///
+    /// # Safety
+    /// All occupied slots' messages are owned by this thread.
+    #[cold]
+    #[inline(never)]
+    unsafe fn evict_fullest_open_batch(&mut self, except: usize) {
+        let mut best_idx = BATCH_SLOTS;
+        let mut best_len = 0u16;
+        for word in 0..self.occupied.len() {
+            let mut mask = self.occupied[word];
+            let base = word * 64;
+            while mask != 0 {
+                let j = base + mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                if j != except && !self.slots[j].batch.is_null() {
+                    let len = self.slots[j].batch_len;
+                    if best_idx == BATCH_SLOTS || len > best_len {
+                        best_idx = j;
+                        best_len = len;
+                    }
+                }
+            }
+        }
+        if best_idx < BATCH_SLOTS {
+            // SAFETY: caller's contract.
+            unsafe { self.flush_slot(best_idx) };
+        }
+    }
+
+    /// Appends small block `m` to slot `i` when `slots[i].batch` is currently
+    /// null: opens a fresh `RemoteBatch` from `local`/`BATCH_POOL` (evicting
+    /// the fullest stale open-batch slot if already at `MAX_OPEN_BATCHES`), and
+    /// falls back to `group_msg` only if `BATCH_POOL` is empty at `MAX_BATCH_SLABS`.
+    ///
+    /// # Safety
+    /// `m` is a live small-block message (`<= MAX_SMALL`) for `self.slots[i].dest`.
+    unsafe fn open_or_fallback(
+        &mut self,
+        local: &mut LocalBatches,
+        hint: usize,
+        i: usize,
+        m: Msg,
+        bytes: usize,
+    ) -> u8 {
+        debug_assert!(self.slots[i].batch.is_null());
+        if self.slots[i].count == 0 {
+            if self.open_batches >= MAX_OPEN_BATCHES {
+                // SAFETY: caller's contract.
+                unsafe { self.evict_fullest_open_batch(i) };
+            }
+            if self.open_batches < MAX_OPEN_BATCHES {
+                let b = local.pop(hint);
+                if !b.is_null() {
+                    // SAFETY: `b` is a live slab owned exclusively here.
+                    unsafe { *(*b).ptrs.as_mut_ptr() = m };
+                    self.slots[i].batch = b;
+                    self.slots[i].batch_len = 1;
+                    self.open_batches += 1;
+                    return self.add_units(i, bytes);
+                }
+            }
+        }
+        // SAFETY: caller's contract.
+        unsafe { self.append_fallback(i, m, bytes) }
+    }
+
+    /// Adds message `m` (of a `bytes`-byte block) for `dest` using `local` for
+    /// `RemoteBatch` slabs; flushes the slot (or all slots if over budget) when
+    /// full, returning whether a flush happened.
     ///
     /// # Safety
     /// `m` is a live message for a block of `dest`, owned by the caller.
-    unsafe fn add(&mut self, dest: *mut Record, m: Msg, bytes: usize) -> bool {
+    unsafe fn add(
+        &mut self,
+        local: &mut LocalBatches,
+        hint: usize,
+        dest: *mut Record,
+        m: Msg,
+        bytes: usize,
+    ) -> bool {
         let i = Self::slot_index(dest);
         let cur_dest = self.slots[i].dest;
         if cur_dest != dest {
@@ -287,7 +461,24 @@ impl BatchCache {
             self.occupied[i >> 6] |= 1u64 << (i & 63);
         }
         // SAFETY: caller's contract; slot `i` now targets `dest`.
-        match unsafe { self.append_to_slot(i, m, bytes) } {
+        let flush = unsafe {
+            if (m.addr() & heap::LARGE_MSG) != 0 || bytes > crate::class::MAX_SMALL {
+                self.append_fallback(i, m, bytes)
+            } else if !self.slots[i].batch.is_null() {
+                let s = &mut self.slots[i];
+                let len = s.batch_len as usize;
+                *(*s.batch).ptrs.as_mut_ptr().add(len) = m;
+                let next_len = len + 1;
+                s.batch_len = next_len as u16;
+                if next_len == heap::REMOTE_BATCH_CAP && s.close_batch() {
+                    self.open_batches -= 1;
+                }
+                self.add_units(i, bytes)
+            } else {
+                self.open_or_fallback(local, hint, i, m, bytes)
+            }
+        };
+        match flush {
             1 => {
                 // SAFETY: this thread owns slot `i`.
                 unsafe { self.flush_slot(i) };
@@ -312,7 +503,9 @@ impl BatchCache {
         // SAFETY: caller's contract.
         unsafe {
             self.slots[i].close();
-            self.slots[i].close_carrier();
+            if self.slots[i].close_batch() {
+                self.open_batches -= 1;
+            }
         }
         let s = self.slots[i];
         self.units = self.units.saturating_sub(s.units as usize);
@@ -347,6 +540,7 @@ impl BatchCache {
         }
         self.occupied = [0; BATCH_SLOTS / 64];
         self.units = 0;
+        debug_assert_eq!(self.open_batches, 0);
     }
 }
 
@@ -438,6 +632,7 @@ unsafe fn settle_locked_no_syscalls(r: *mut Record) -> Option<(NonNull<u8>, u16,
 unsafe fn release_caches_unlocked(r: *mut Record) {
     // SAFETY: caller's contract.
     unsafe {
+        (*(*r).local_batches.get()).release_all(shard_hint(r));
         let h = &mut *(*r).inner.get();
         h.release_kept_pages(0);
         h.release_idle_reap_page();
@@ -542,7 +737,28 @@ unsafe fn drain_into(r: *mut Record, h: &mut Inner, limit: usize) -> bool {
         if m.is_null() {
             return false;
         }
-        (*r).remainder.set(h.free_msgs(m, limit));
+        let local = &mut *(*r).local_batches.get();
+        let hint = shard_hint(r);
+        let mut n = 0usize;
+        while !m.is_null() && n < limit {
+            let next = <MsgLink as crate::remote::Link>::next(m);
+            if heap::is_batch_msg(m) {
+                let b = heap::untag_batch_msg(m);
+                let weight = 1 + ((*b).count >> 5);
+                h.free_remote_batch(b);
+                local.push(b, hint);
+                if limit != usize::MAX {
+                    n = n.saturating_add(weight);
+                }
+            } else {
+                h.free_msg(m);
+                if limit != usize::MAX {
+                    n += 1;
+                }
+            }
+            m = next;
+        }
+        (*r).remainder.set(m);
         true
     }
 }
@@ -572,11 +788,31 @@ fn torn_allocate(layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
             !(*(*r).batch.get()).has_occupied(),
             "parked record must have an empty BatchCache"
         );
+        debug_assert_eq!(
+            (*(*r).batch.get()).open_batches,
+            0,
+            "parked record must hold no open RemoteBatch slabs"
+        );
         (*(*r).inner.get()).alloc(layout)
     };
+    // SAFETY: as above; detach any slabs cached by `record_mail` during `alloc`
+    // and push them to `BATCH_POOL` after dropping `POOL.lock()`.
+    let detached_batches = unsafe { (*(*r).local_batches.get()).detach_all() };
+    let hint = shard_hint(r);
     // SAFETY: as above.
     let detached = unsafe { settle_locked_no_syscalls(r) };
     drop(g);
+    if detached_batches.2 > 0 {
+        // SAFETY: detached valid chain from `BATCH_POOL`, pushed outside `POOL.lock()`.
+        unsafe {
+            crate::cache::push_batch_bulk(
+                hint,
+                detached_batches.0,
+                detached_batches.1,
+                detached_batches.2,
+            )
+        };
+    }
     if let Some((base, arena_idx, arena_first)) = detached {
         // SAFETY: detached unused segment, outside `POOL.lock()`.
         unsafe { push_detached_segment(base, arena_idx, arena_first) };
@@ -648,7 +884,8 @@ extern "C" fn remote_free_slow(owner: *mut (), m: Msg, bytes: usize, cur: *mut R
     // SAFETY: newly initialized current thread record; `dest` is a live record.
     unsafe {
         let batch = &mut *(*r).batch.get();
-        if batch.add(dest, m, bytes) && has_mail(r) {
+        let local = &mut *(*r).local_batches.get();
+        if batch.add(local, shard_hint(r), dest, m, bytes) && has_mail(r) {
             drain(r, DRAIN_LIMIT);
         }
     }
@@ -661,8 +898,91 @@ unsafe extern "C" fn remote_free_collide(r: *mut Record, dest: *mut Record, m: M
     // SAFETY: `r` is the current thread's record; `dest` is a live record.
     unsafe {
         let batch = &mut *(*r).batch.get();
-        if batch.add(dest, m, bytes) && has_mail(r) {
+        let local = &mut *(*r).local_batches.get();
+        if batch.add(local, shard_hint(r), dest, m, bytes) && has_mail(r) {
             drain(r, DRAIN_LIMIT);
+        }
+    }
+}
+
+/// Cold path for `remote_free` when opening a `RemoteBatch` slab for slot `i`
+/// or falling back to `group_msg` (when `MAX_OPEN_BATCHES` is reached or
+/// `BATCH_POOL` is empty at `MAX_BATCH_SLABS`).
+#[cold]
+#[inline(never)]
+unsafe extern "C" fn remote_free_open_or_fallback(r: *mut Record, i: usize, m: Msg, bytes: usize) {
+    // SAFETY: `r` is the current thread's record; slot `i` already targets `m`'s owner.
+    unsafe {
+        let batch = &mut *(*r).batch.get();
+        let local = &mut *(*r).local_batches.get();
+        match batch.open_or_fallback(local, shard_hint(r), i, m, bytes) {
+            1 => {
+                batch.flush_slot(i);
+                if has_mail(r) {
+                    drain(r, DRAIN_LIMIT);
+                }
+            }
+            2 => {
+                batch.flush_all();
+                if has_mail(r) {
+                    drain(r, DRAIN_LIMIT);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Cold path for `remote_free` when a medium or large block bypasses `RemoteBatch`.
+#[cold]
+#[inline(never)]
+unsafe extern "C" fn remote_free_nonbatch(r: *mut Record, i: usize, m: Msg, bytes: usize) {
+    // SAFETY: `r` is the current thread's record; slot `i` already targets `m`'s owner.
+    unsafe {
+        let batch = &mut *(*r).batch.get();
+        match batch.append_fallback(i, m, bytes) {
+            1 => {
+                batch.flush_slot(i);
+                if has_mail(r) {
+                    drain(r, DRAIN_LIMIT);
+                }
+            }
+            2 => {
+                batch.flush_all();
+                if has_mail(r) {
+                    drain(r, DRAIN_LIMIT);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Cold path for `remote_free` when slot `i`'s active `RemoteBatch` fills to
+/// `REMOTE_BATCH_CAP` (`510` entries).
+#[cold]
+#[inline(never)]
+unsafe extern "C" fn remote_free_batch_full(r: *mut Record, i: usize, flush: u8) {
+    // SAFETY: `r` is the current thread's record; slot `i` holds a full open `RemoteBatch`.
+    unsafe {
+        let batch = &mut *(*r).batch.get();
+        if batch.slots[i].close_batch() {
+            batch.open_batches -= 1;
+        }
+        match flush {
+            1 => {
+                batch.flush_slot(i);
+                if has_mail(r) {
+                    drain(r, DRAIN_LIMIT);
+                }
+            }
+            2 => {
+                batch.flush_all();
+                if has_mail(r) {
+                    drain(r, DRAIN_LIMIT);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -693,10 +1013,11 @@ unsafe extern "C" fn remote_free_flush_all(r: *mut Record) {
     }
 }
 
-/// A block of another heap was freed on this thread: batch it for its owner.
-/// All non-leaf transitions (init, torn-thread send, hash collision, flush/drain)
-/// tail-call cold `extern "C"` helpers so the steady-state slot-hit path stays
-/// a leaf function with minimal register spills.
+/// A block of another heap was freed on this thread: append its pointer into
+/// the destination slot's out-of-band [`RemoteBatch`] without touching the
+/// freed block's cache line. All cold transitions (init, torn thread, hash
+/// collision, slab open/fallback, batch full, medium/large, flush/drain) tail-call
+/// cold `extern "C"` helpers so the steady-state path stays a zero-spill leaf.
 #[cold]
 #[inline(never)]
 extern "C" fn remote_free(owner: *mut (), m: Msg, bytes: usize) {
@@ -718,7 +1039,23 @@ extern "C" fn remote_free(owner: *mut (), m: Msg, bytes: usize) {
             batch.slots[i].dest = dest;
             batch.occupied[i >> 6] |= 1u64 << (i & 63);
         }
-        match batch.append_to_slot(i, m, bytes) {
+        if (m.addr() & heap::LARGE_MSG) != 0 || bytes > crate::class::MAX_SMALL {
+            return remote_free_nonbatch(cur, i, m, bytes);
+        }
+        let s = &mut batch.slots[i];
+        let b = s.batch;
+        if b.is_null() {
+            return remote_free_open_or_fallback(cur, i, m, bytes);
+        }
+        let len = s.batch_len as usize;
+        *(*b).ptrs.as_mut_ptr().add(len) = m;
+        let next_len = len + 1;
+        s.batch_len = next_len as u16;
+        let flush = batch.add_units(i, bytes);
+        if next_len == heap::REMOTE_BATCH_CAP {
+            return remote_free_batch_full(cur, i, flush);
+        }
+        match flush {
             1 => remote_free_flush_slot(cur, i),
             2 => remote_free_flush_all(cur),
             _ => {}
@@ -945,6 +1282,9 @@ fn new_record() -> *mut Record {
         (&raw mut (*r).inner).cast::<Inner>().write(inner);
         (&raw mut (*r).remote).write(Remote::new());
         (&raw mut (*r).remainder).write(Cell::new(ptr::null_mut()));
+        (&raw mut (*r).local_batches)
+            .cast::<LocalBatches>()
+            .write(LocalBatches::new());
         (&raw mut (*r).warm).write(Cell::new(false));
     }
     let mut head = RECORDS.load(Ordering::Relaxed);
@@ -1014,7 +1354,8 @@ fn owner_this() -> *mut Inner {
 
 /// `allocate` after the fast path on `this` found no block: the heap's slow
 /// path, with the heap made first if the thread is still on the empty heap.
-#[inline(always)]
+#[cold]
+#[inline(never)]
 fn allocate_slow(mut this: *mut Inner, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
     if this == empty().cast() {
         this = current();
@@ -1275,11 +1616,7 @@ unsafe impl Allocator for ShardAlloc {
         let this = owner_this();
         // SAFETY: caller's contract; `this` is the empty heap or the current
         // thread's heap, whose owner stamp is its address.
-        unsafe {
-            Inner::dealloc_owned(this, ptr.as_ptr(), layout, |owner, m| {
-                remote_free(owner, m, layout.size())
-            })
-        }
+        unsafe { Inner::dealloc_owned(this, ptr.as_ptr(), layout, remote_free) }
     }
 
     unsafe fn grow(
@@ -1625,76 +1962,150 @@ pub(crate) mod tests {
         assert_eq!(record_stats(r).allocated_bytes, 0);
     }
 
+    /// Drains a message list taken directly from a test mailbox into `h`,
+    /// returning any `RemoteBatch` slabs to `local` so global `BATCH_POOL`
+    /// inventory stays balanced across tests.
+    unsafe fn drain_msgs_for_test(
+        h: &mut Inner,
+        local: &mut LocalBatches,
+        hint: usize,
+        mut m: Msg,
+    ) -> usize {
+        let mut count = 0usize;
+        // SAFETY: caller's contract.
+        unsafe {
+            while !m.is_null() {
+                let next = <MsgLink as crate::remote::Link>::next(m);
+                if heap::is_batch_msg(m) {
+                    let b = heap::untag_batch_msg(m);
+                    h.free_remote_batch(b);
+                    local.push(b, hint);
+                } else {
+                    h.free_msg(m);
+                }
+                count += 1;
+                m = next;
+            }
+        }
+        count
+    }
+
     #[test]
-    fn big_frees_travel_listed_in_one_carrier_block() {
+    fn frees_travel_in_out_of_band_remote_batch_without_touching_blocks() {
         let _g = serial();
         let heap = heap::LocalHeap::new();
-        let l = Layout::new::<[u8; 1024]>();
+        let l = Layout::new::<[u8; 64]>();
         let keep = heap.allocate(l).unwrap(); // keeps the page in use
         let blocks: Vec<*mut u8> = (0..8)
             .map(|_| heap.allocate(l).unwrap().cast::<u8>().as_ptr())
             .collect();
         let dest = new_record(); // a mailbox only: nothing of its heap is freed
         let mut batch = BatchCache::new();
+        let mut local = LocalBatches::new();
+        let hint = shard_hint(dest);
         // SAFETY: the blocks are live blocks of `heap`, owned here; `dest` is
         // never freed, and its inbox is taken here only.
         unsafe {
             for &b in &blocks {
                 ptr::write_bytes(b, 0xAB, l.size());
-                batch.add(dest, heap::small_msg(b), l.size());
+                batch.add(&mut local, hint, dest, heap::small_msg(b), l.size());
             }
             batch.flush_all();
             let m = (*dest).remote.take_all();
             assert!(!m.is_null());
             assert!(
                 <MsgLink as crate::remote::Link>::next(m).is_null(),
-                "one message"
+                "one RemoteBatch message"
             );
-            assert_ne!(m.addr() & heap::CARRIER_MSG, 0);
-            let carrier = m.map_addr(|a| a & !heap::CARRIER_MSG);
-            for &b in blocks.iter().filter(|&&b| b != carrier) {
+            assert!(heap::is_batch_msg(m));
+            for &b in &blocks {
                 let line = core::slice::from_raw_parts(b, 64);
                 assert!(
                     line.iter().all(|&x| x == 0xAB),
-                    "a listed block was written"
+                    "out-of-band RemoteBatch must not write any freed block"
                 );
             }
-            assert!(heap.inner().free_msgs(m, 1).is_null());
+            assert_eq!(drain_msgs_for_test(heap.inner(), &mut local, hint, m), 1);
             assert_eq!(heap.stats().allocated_bytes, l.size());
             heap.deallocate(keep.cast(), l);
         }
+        local.release_all(hint);
         assert_eq!(heap.stats().allocated_bytes, 0);
     }
 
     #[test]
-    fn frees_from_one_page_travel_as_one_message() {
+    fn overflow_past_max_open_batches_evicts_fullest_and_fallback_coalesces_group() {
         let _g = serial();
         let heap = heap::LocalHeap::new();
-        let l = Layout::new::<[u8; 64]>(); // below CARRIER_MIN: a group
+        let l = Layout::new::<[u8; 64]>();
         let keep = heap.allocate(l).unwrap(); // keeps the page in use
-        let blocks: Vec<*mut u8> = (0..8)
-            .map(|_| heap.allocate(l).unwrap().cast::<u8>().as_ptr())
-            .collect();
-        let dest = new_record(); // a mailbox only: nothing of its heap is freed
         let mut batch = BatchCache::new();
-        // SAFETY: the blocks are live blocks of `heap`, owned here; `dest` is
-        // never freed, and its inbox is taken here only.
+        let mut local = LocalBatches::new();
+        // Open `MAX_OPEN_BATCHES` distinct non-colliding slots, giving slot 2 the
+        // fullest open batch (3 blocks), then add to a 9th destination: slot 2 must
+        // be evicted and flushed while `open_batches` stays capped at `MAX_OPEN_BATCHES`.
+        let mut dests: Vec<*mut Record> = Vec::new();
+        let mut used_slots = std::collections::BTreeSet::new();
+        while dests.len() <= MAX_OPEN_BATCHES as usize {
+            let r = new_record();
+            let idx = BatchCache::slot_index(r);
+            if used_slots.insert(idx) {
+                dests.push(r);
+            }
+        }
+        let hint = shard_hint(dests[0]);
+        // SAFETY: live blocks of `heap`, dedicated mailbox records.
         unsafe {
+            for (k, &d) in dests[..MAX_OPEN_BATCHES as usize].iter().enumerate() {
+                let n = if k == 2 { 3 } else { 1 };
+                for _ in 0..n {
+                    let p = heap.allocate(l).unwrap().cast::<u8>().as_ptr();
+                    batch.add(&mut local, hint, d, heap::small_msg(p), l.size());
+                }
+            }
+            assert_eq!(batch.open_batches, MAX_OPEN_BATCHES);
+            let ninth_dest = dests[MAX_OPEN_BATCHES as usize];
+            let p9 = heap.allocate(l).unwrap().cast::<u8>().as_ptr();
+            batch.add(&mut local, hint, ninth_dest, heap::small_msg(p9), l.size());
+            assert_eq!(
+                batch.open_batches, MAX_OPEN_BATCHES,
+                "open_batches cap must never be exceeded"
+            );
+            // Destination 2 (the fullest open batch) must have been evicted & flushed.
+            let m2 = (*dests[2]).remote.take_all();
+            assert!(!m2.is_null() && heap::is_batch_msg(m2));
+            assert_eq!((*heap::untag_batch_msg(m2)).count, 3);
+            assert_eq!(drain_msgs_for_test(heap.inner(), &mut local, hint, m2), 1);
+
+            // Also verify `append_fallback` coalesces same-page frees into one `group_msg`
+            // (used when `BATCH_POOL` is empty at `MAX_BATCH_SLABS`).
+            batch.flush_all();
+            for &d in &dests {
+                let m = (*d).remote.take_all();
+                drain_msgs_for_test(heap.inner(), &mut local, hint, m);
+            }
+            let fb_dest = dests[0];
+            let fb_slot = BatchCache::slot_index(fb_dest);
+            batch.slots[fb_slot].dest = fb_dest;
+            batch.occupied[fb_slot >> 6] |= 1u64 << (fb_slot & 63);
+            let blocks: Vec<*mut u8> = (0..8)
+                .map(|_| heap.allocate(l).unwrap().cast::<u8>().as_ptr())
+                .collect();
             for &b in &blocks {
-                batch.add(dest, heap::small_msg(b), l.size());
+                batch.append_fallback(fb_slot, heap::small_msg(b), l.size());
             }
             batch.flush_all();
-            let m = (*dest).remote.take_all();
-            assert!(!m.is_null());
+            let m_fb = (*fb_dest).remote.take_all();
+            assert!(!m_fb.is_null());
             assert!(
-                <MsgLink as crate::remote::Link>::next(m).is_null(),
-                "one message"
+                <MsgLink as crate::remote::Link>::next(m_fb).is_null(),
+                "fallback frees on one page coalesce into one group_msg"
             );
-            assert_ne!(m.addr() & heap::GROUP_MSG, 0);
-            assert!(heap.inner().free_msgs(m, 1).is_null());
-            assert_eq!(heap.stats().allocated_bytes, l.size());
+            assert_ne!(m_fb.addr() & heap::GROUP_MSG, 0);
+            assert_eq!(drain_msgs_for_test(heap.inner(), &mut local, hint, m_fb), 1);
             heap.deallocate(keep.cast(), l);
         }
+        local.release_all(hint);
         assert_eq!(heap.stats().allocated_bytes, 0);
     }
 
@@ -2021,39 +2432,52 @@ pub(crate) mod tests {
         let heap = heap::LocalHeap::new();
         let dest = new_record();
         let mut batch = BatchCache::new();
+        let mut local = LocalBatches::new();
+        let hint = shard_hint(dest);
 
-        // 1. Single >= 256 B remote free (`listed == 0` in `close_carrier` -> untagged plain msg).
+        // 1. Single small remote free travels in a 1-entry RemoteBatch.
         let l256 = Layout::new::<[u8; 256]>();
         let keep256 = heap.allocate(l256).unwrap();
         let b1 = heap.allocate(l256).unwrap().cast::<u8>().as_ptr();
         // SAFETY: live block of `heap`; `dest` is a dedicated mailbox.
         unsafe {
-            assert!(!batch.add(dest, heap::small_msg(b1), l256.size()));
+            assert!(!batch.add(&mut local, hint, dest, heap::small_msg(b1), l256.size()));
             batch.flush_all();
             let m = (*dest).remote.take_all();
-            assert_eq!(m, b1, "single carrier with listed==0 must flush untagged");
-            assert!(heap.inner().free_msgs(m, 4).is_null());
+            assert!(heap::is_batch_msg(m));
+            assert_eq!((*heap::untag_batch_msg(m)).count, 1);
+            assert_eq!(drain_msgs_for_test(heap.inner(), &mut local, hint, m), 1);
         }
 
-        // 2. Carrier filled to exact `room` (256 B -> room = 256/8 - 2 = 30 listed + 1 carrier = 31).
-        let bs31: Vec<*mut u8> = (0..31)
-            .map(|_| heap.allocate(l256).unwrap().cast::<u8>().as_ptr())
+        // 2. RemoteBatch filled past exact REMOTE_BATCH_CAP (510 -> closes & opens 2nd slab).
+        let l64 = Layout::new::<[u8; 64]>();
+        let keep64 = heap.allocate(l64).unwrap();
+        let cap_plus = if cfg!(miri) {
+            32
+        } else {
+            heap::REMOTE_BATCH_CAP + 5
+        };
+        let bs_many: Vec<*mut u8> = (0..cap_plus)
+            .map(|_| heap.allocate(l64).unwrap().cast::<u8>().as_ptr())
             .collect();
         // SAFETY: live blocks of `heap`.
         unsafe {
-            for &p in &bs31 {
-                batch.add(dest, heap::small_msg(p), l256.size());
+            for &p in &bs_many {
+                batch.add(&mut local, hint, dest, heap::small_msg(p), l64.size());
             }
             batch.flush_all();
             let m = (*dest).remote.take_all();
             assert!(!m.is_null());
-            assert!(heap.inner().free_msgs(m, 4).is_null());
+            let msgs = drain_msgs_for_test(heap.inner(), &mut local, hint, m);
+            if !cfg!(miri) {
+                assert_eq!(msgs, 2, "510 full slab + 5-entry slab = 2 RemoteBatch msgs");
+            }
+            heap.deallocate(keep64.cast(), l64);
             heap.deallocate(keep256.cast(), l256);
         }
         assert_eq!(heap.stats().allocated_bytes, 0);
 
-        // 3. Mixed group (< 256 B) + carrier (>= 256 B) + medium + large in one slot.
-        let l64 = Layout::new::<[u8; 64]>();
+        // 3. Mixed small (64 B + 1 KiB) + medium + large in one slot.
         let l1k = Layout::new::<[u8; 1024]>();
         let lmed = Layout::from_size_align(256 << 10, 16).unwrap();
         let lbig = Layout::from_size_align(3 << 20, 16).unwrap();
@@ -2065,39 +2489,41 @@ pub(crate) mod tests {
         let lg1 = heap.allocate(lbig).unwrap().cast::<u8>().as_ptr();
         // SAFETY: live blocks of `heap` (`LocalHeap` large header sits at `lg1 - PAGE`).
         unsafe {
-            batch.add(dest, heap::small_msg(g1), l64.size());
-            batch.add(dest, heap::small_msg(g2), l64.size());
-            batch.add(dest, heap::small_msg(c1), l1k.size());
-            batch.add(dest, heap::small_msg(c2), l1k.size());
+            batch.add(&mut local, hint, dest, heap::small_msg(g1), l64.size());
+            batch.add(&mut local, hint, dest, heap::small_msg(g2), l64.size());
+            batch.add(&mut local, hint, dest, heap::small_msg(c1), l1k.size());
+            batch.add(&mut local, hint, dest, heap::small_msg(c2), l1k.size());
             // Medium block triggers immediate flush due to >= SLOT_FLUSH_UNITS.
-            assert!(batch.add(dest, heap::small_msg(m1), lmed.size()));
+            assert!(batch.add(&mut local, hint, dest, heap::small_msg(m1), lmed.size()));
             // Large block triggers immediate flush due to unit saturation.
             let h = heap::large_header_before(lg1);
-            assert!(batch.add(dest, heap::large_header_msg(h), lbig.size()));
-            let mut m = (*dest).remote.take_all();
-            while !m.is_null() {
-                m = heap.inner().free_msgs(m, 64);
-            }
+            assert!(batch.add(
+                &mut local,
+                hint,
+                dest,
+                heap::large_header_msg(h),
+                lbig.size()
+            ));
+            let m = (*dest).remote.take_all();
+            drain_msgs_for_test(heap.inner(), &mut local, hint, m);
         }
         assert_eq!(heap.stats().allocated_bytes, 0);
 
-        // 4. Multi-page 16 B group burst: 4095 x 16 B blocks spanning multiple 16 KiB slots (tests max count & i16 offset).
+        // 4. Multi-slab 16 B burst: 4095 x 16 B blocks spanning 9 RemoteBatch slabs.
         if !cfg!(miri) {
             let l16 = Layout::new::<[u8; 16]>();
             let keep16 = heap.allocate(l16).unwrap();
             let b4095: Vec<*mut u8> = (0..4095)
                 .map(|_| heap.allocate(l16).unwrap().cast::<u8>().as_ptr())
                 .collect();
-            // SAFETY: live 16 B blocks of one slot.
+            // SAFETY: live 16 B blocks of `heap`.
             unsafe {
                 for &p in &b4095 {
-                    batch.add(dest, heap::small_msg(p), l16.size());
+                    batch.add(&mut local, hint, dest, heap::small_msg(p), l16.size());
                 }
                 batch.flush_all();
-                let mut m = (*dest).remote.take_all();
-                while !m.is_null() {
-                    m = heap.inner().free_msgs(m, 64);
-                }
+                let m = (*dest).remote.take_all();
+                drain_msgs_for_test(heap.inner(), &mut local, hint, m);
                 heap.deallocate(keep16.cast(), l16);
             }
             assert_eq!(heap.stats().allocated_bytes, 0);
@@ -2120,18 +2546,62 @@ pub(crate) mod tests {
             let p2 = heap.allocate(l64).unwrap().cast::<u8>().as_ptr();
             // SAFETY: live blocks; collision on `d2` must flush `d1`.
             unsafe {
-                batch.add(d1, heap::small_msg(p1), l64.size());
-                batch.add(d2, heap::small_msg(p2), l64.size());
+                batch.add(&mut local, hint, d1, heap::small_msg(p1), l64.size());
+                batch.add(&mut local, hint, d2, heap::small_msg(p2), l64.size());
                 let m1 = (*d1).remote.take_all();
-                assert_eq!(m1, p1, "colliding slot must flush previous destination");
+                assert!(
+                    heap::is_batch_msg(m1),
+                    "colliding slot must flush previous destination"
+                );
                 batch.flush_all();
                 let m2 = (*d2).remote.take_all();
-                assert_eq!(m2, p2);
-                assert!(heap.inner().free_msgs(m1, 4).is_null());
-                assert!(heap.inner().free_msgs(m2, 4).is_null());
+                assert!(heap::is_batch_msg(m2));
+                drain_msgs_for_test(heap.inner(), &mut local, hint, m1);
+                drain_msgs_for_test(heap.inner(), &mut local, hint, m2);
             }
             assert_eq!(heap.stats().allocated_bytes, 0);
         }
+        local.release_all(hint);
+    }
+
+    #[cfg(all(target_os = "linux", not(miri)))]
+    #[test]
+    fn t7_fork_while_another_thread_holds_batch_pool_lock() {
+        let _g = serial();
+        // Ensure fork handlers are registered.
+        drop(Box::new_in(1u64, ShardAlloc::new()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            // SAFETY: paired unlock below.
+            unsafe { crate::cache::lock_batch_shard_for_test(7) };
+            tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            // SAFETY: lock held above.
+            unsafe { crate::cache::unlock_batch_shard_for_test(7) };
+        });
+        rx.recv().unwrap();
+        // SAFETY: fork; child touches `BATCH_POOL` (via pop/push on shard 7) and `_exit`s.
+        match unsafe { libc::fork() } {
+            0 => unsafe {
+                let (h, n) = crate::cache::pop_batch_bulk(7, 2);
+                if n > 0 {
+                    let mut tail = h;
+                    while !(*tail).next.is_null() {
+                        tail = (*tail).next.cast();
+                    }
+                    crate::cache::push_batch_bulk(7, h, tail, n);
+                }
+                libc::_exit(0)
+            },
+            pid => {
+                assert!(pid > 0);
+                let mut st = 0;
+                // SAFETY: waiting for our own child.
+                assert_eq!(unsafe { libc::waitpid(pid, &mut st, 0) }, pid);
+                assert!(libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0);
+            }
+        }
+        holder.join().unwrap();
     }
 
     #[cfg(all(target_os = "linux", not(miri)))]

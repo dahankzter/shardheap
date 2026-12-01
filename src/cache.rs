@@ -18,10 +18,12 @@
 //! process-wide pool is bypassed while unit tests exercise `ArenaPool` directly
 //! with small chunk sizes.
 
+use core::cell::UnsafeCell;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, AtomicUsize};
 
+use crate::heap::RemoteBatch;
 use crate::os;
 use crate::segment::{self, SEGMENT_SIZE};
 
@@ -102,7 +104,6 @@ static POOL: ArenaPool = ArenaPool::new(SEGMENT_SIZE, ARENA_ALIGN);
 #[cfg(not(miri))]
 static LAST_SWEEP_MS: AtomicU64 = AtomicU64::new(0);
 
-#[cfg_attr(miri, allow(dead_code))]
 #[inline]
 fn wait(spins: &mut u32) {
     if *spins < 64 {
@@ -425,24 +426,348 @@ impl ArenaPool {
     }
 }
 
-/// Takes the arena registry lock before `fork`.
+// ---- Bounded striped RemoteBatch slab pool ---------------------------------
+
+/// Number of cache-line-padded spinlocked shards in [`BATCH_POOL`].
+const BATCH_SHARDS: usize = 32;
+/// Slabs mapped per OS chunk (`64 KiB` natively, `16 KiB` under Miri).
+#[cfg(not(miri))]
+const BATCH_CHUNK_SLABS: usize = 16;
+#[cfg(miri)]
+const BATCH_CHUNK_SLABS: usize = 4;
+/// Hard ceiling on total `RemoteBatch` slabs (`8 MiB` natively, `128 KiB` under Miri;
+/// mapped lazily in `64 KiB` chunks so lean workloads map zero or one chunk).
+#[cfg(not(miri))]
+const MAX_BATCH_SLABS: usize = 2048;
+#[cfg(miri)]
+const MAX_BATCH_SLABS: usize = 32;
+/// Upper bound on mapped OS chunks (`MAX_BATCH_SLABS / BATCH_CHUNK_SLABS <= 128`).
+const MAX_BATCH_CHUNKS: usize = 128;
+
+/// Slabs transferred per shard lock op on bulk refill / return.
+#[cfg(not(miri))]
+pub(crate) const BATCH_BULK: usize = 4;
+#[cfg(miri)]
+pub(crate) const BATCH_BULK: usize = 4;
+
+/// Per-thread local slab cache ceiling before bulk-returning [`BATCH_BULK`] slabs
+/// (leaving `LOCAL_BATCH_CAP - BATCH_BULK = 4` slabs locally natively so 64 producer
+/// threads hold at most `1 MiB` total while avoiding lock ping-pong).
+#[cfg(not(miri))]
+pub(crate) const LOCAL_BATCH_CAP: usize = 8;
+#[cfg(miri)]
+pub(crate) const LOCAL_BATCH_CAP: usize = 6;
+
+const _: () = assert!(MAX_BATCH_SLABS / BATCH_CHUNK_SLABS <= MAX_BATCH_CHUNKS);
+const _: () = assert!(BATCH_BULK > 0 && BATCH_BULK <= BATCH_CHUNK_SLABS);
+const _: () = assert!(LOCAL_BATCH_CAP > BATCH_BULK);
+
+#[repr(align(64))]
+struct BatchShard {
+    locked: AtomicBool,
+    /// Relaxed count of free slabs in this shard (exact under `locked`), used
+    /// to skip empty shards without taking their lock during cross-shard steals.
+    count: AtomicUsize,
+    head: UnsafeCell<*mut RemoteBatch>,
+}
+
+// SAFETY: `head` is only read/written while `locked` is held (`Acquire`/`Release`).
+unsafe impl Sync for BatchShard {}
+// SAFETY: as above.
+unsafe impl Send for BatchShard {}
+
+impl BatchShard {
+    const fn new() -> Self {
+        BatchShard {
+            locked: AtomicBool::new(false),
+            count: AtomicUsize::new(0),
+            head: UnsafeCell::new(ptr::null_mut()),
+        }
+    }
+
+    /// Takes the shard lock without a guard.
+    ///
+    /// # Safety
+    /// Paired with [`unlock_raw`]; no syscalls or nested locks while held.
+    unsafe fn lock_raw(&self) {
+        let mut spins = 0;
+        while self.locked.swap(true, Acquire) {
+            wait(&mut spins);
+        }
+    }
+
+    /// Releases a lock taken with [`lock_raw`].
+    ///
+    /// # Safety
+    /// Lock is currently held.
+    unsafe fn unlock_raw(&self) {
+        self.locked.store(false, Release);
+    }
+}
+
+/// ABA-free, fork-safe, bounded striped pool of 4 KiB [`RemoteBatch`] slabs.
+///
+/// Lock order across the allocator is strictly:
+/// `shard::POOL -> cache::POOL (ArenaPool) -> cache::BATCH_POOL.shards[0..32]`.
+/// `os::map_aligned` is always called outside all shard locks.
+struct BatchPool {
+    shards: [BatchShard; BATCH_SHARDS],
+    allocated_slabs: AtomicUsize,
+    chunks_len: AtomicUsize,
+    chunks: [AtomicPtr<u8>; MAX_BATCH_CHUNKS],
+    max_slabs: usize,
+    chunk_slabs: usize,
+}
+
+static BATCH_POOL: BatchPool = BatchPool::new(MAX_BATCH_SLABS, BATCH_CHUNK_SLABS);
+
+impl BatchPool {
+    const fn new(max_slabs: usize, chunk_slabs: usize) -> Self {
+        assert!(chunk_slabs > 0 && max_slabs >= chunk_slabs);
+        assert!(max_slabs / chunk_slabs <= MAX_BATCH_CHUNKS);
+        BatchPool {
+            shards: [const { BatchShard::new() }; BATCH_SHARDS],
+            allocated_slabs: AtomicUsize::new(0),
+            chunks_len: AtomicUsize::new(0),
+            chunks: [const { AtomicPtr::new(ptr::null_mut()) }; MAX_BATCH_CHUNKS],
+            max_slabs,
+            chunk_slabs,
+        }
+    }
+
+    /// Pops up to `want` slabs from `shards[shard_idx]`, returning `(head, taken)`.
+    fn try_pop_shard(&self, shard_idx: usize, want: usize) -> (*mut RemoteBatch, usize) {
+        if want == 0 || self.shards[shard_idx].count.load(Relaxed) == 0 {
+            return (ptr::null_mut(), 0);
+        }
+        let s = &self.shards[shard_idx];
+        // SAFETY: paired unlock before return; zero syscalls under lock.
+        unsafe { s.lock_raw() };
+        // SAFETY: lock held.
+        let head = unsafe { *s.head.get() };
+        if head.is_null() {
+            // SAFETY: lock held.
+            unsafe { s.unlock_raw() };
+            return (ptr::null_mut(), 0);
+        }
+        let mut cur = head;
+        let mut taken = 1usize;
+        // SAFETY: slabs on the free list are live and linked through `next`.
+        unsafe {
+            while taken < want {
+                let next = (*cur).next.cast::<RemoteBatch>();
+                if next.is_null() {
+                    break;
+                }
+                cur = next;
+                taken += 1;
+            }
+            let rem = (*cur).next.cast::<RemoteBatch>();
+            (*cur).next = ptr::null_mut();
+            *s.head.get() = rem;
+        }
+        let prev = s.count.load(Relaxed);
+        debug_assert!(prev >= taken);
+        s.count.store(prev - taken, Relaxed);
+        // SAFETY: lock held.
+        unsafe { s.unlock_raw() };
+        (head, taken)
+    }
+
+    /// Prepends the linked chain `head..=tail` (`count` slabs) to `shards[hint & 31]`.
+    ///
+    /// # Safety
+    /// `head..=tail` is a well-formed list of `count` live `RemoteBatch` slabs
+    /// owned exclusively by the caller.
+    unsafe fn push_bulk(
+        &self,
+        hint: usize,
+        head: *mut RemoteBatch,
+        tail: *mut RemoteBatch,
+        count: usize,
+    ) {
+        debug_assert!(!head.is_null() && !tail.is_null() && count > 0);
+        let s = &self.shards[hint & (BATCH_SHARDS - 1)];
+        // SAFETY: paired unlock before return; zero syscalls under lock.
+        unsafe {
+            s.lock_raw();
+            let old = *s.head.get();
+            (*tail).next = old.cast();
+            *s.head.get() = head;
+            let prev = s.count.load(Relaxed);
+            s.count.store(prev + count, Relaxed);
+            s.unlock_raw();
+        }
+    }
+
+    /// Pops up to `want` slabs starting at shard `hint & 31`, stealing from any
+    /// non-empty shard on miss, or mapping a fresh chunk outside all locks up to
+    /// `max_slabs`. Returns `(null, 0)` when empty and at the hard cap.
+    fn pop_bulk(&self, hint: usize, want: usize) -> (*mut RemoteBatch, usize) {
+        if want == 0 {
+            return (ptr::null_mut(), 0);
+        }
+        for off in 0..BATCH_SHARDS {
+            let (head, n) = self.try_pop_shard((hint + off) & (BATCH_SHARDS - 1), want);
+            if n > 0 {
+                return (head, n);
+            }
+        }
+        let mut cur = self.allocated_slabs.load(Relaxed);
+        loop {
+            if cur + self.chunk_slabs > self.max_slabs {
+                return (ptr::null_mut(), 0);
+            }
+            match self.allocated_slabs.compare_exchange_weak(
+                cur,
+                cur + self.chunk_slabs,
+                Relaxed,
+                Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+        let chunk_bytes = self.chunk_slabs * core::mem::size_of::<RemoteBatch>();
+        // SAFETY: `chunk_bytes` is a nonzero multiple of `os::PAGE`; `os::PAGE` alignment.
+        let Some(base) = (unsafe { os::map_aligned(chunk_bytes, os::PAGE) }) else {
+            self.allocated_slabs.fetch_sub(self.chunk_slabs, Relaxed);
+            return (ptr::null_mut(), 0);
+        };
+        let cidx = self.chunks_len.fetch_add(1, Relaxed);
+        debug_assert!(cidx < MAX_BATCH_CHUNKS);
+        if cidx < MAX_BATCH_CHUNKS {
+            self.chunks[cidx].store(base.as_ptr(), Release);
+        }
+        let base_slab = base.as_ptr().cast::<RemoteBatch>();
+        let give = want.min(self.chunk_slabs);
+        // SAFETY: `base_slab` covers `chunk_slabs` zero-initialized `RemoteBatch` slabs.
+        unsafe {
+            for i in 0..give - 1 {
+                (*base_slab.add(i)).next = base_slab.add(i + 1).cast();
+            }
+            (*base_slab.add(give - 1)).next = ptr::null_mut();
+            let rem = self.chunk_slabs - give;
+            if rem > 0 {
+                let rem_head = base_slab.add(give);
+                let rem_tail = base_slab.add(self.chunk_slabs - 1);
+                for i in give..self.chunk_slabs - 1 {
+                    (*base_slab.add(i)).next = base_slab.add(i + 1).cast();
+                }
+                (*rem_tail).next = ptr::null_mut();
+                self.push_bulk(hint, rem_head, rem_tail, rem);
+            }
+        }
+        (base_slab, give)
+    }
+
+    /// Acquires all shard locks in ascending index order (`0..32`) for `fork`.
+    ///
+    /// # Safety
+    /// Paired with [`unlock_for_fork`].
+    #[cfg(all(unix, not(miri)))]
+    unsafe fn lock_for_fork(&self) {
+        for s in &self.shards {
+            // SAFETY: caller's contract.
+            unsafe { s.lock_raw() };
+        }
+    }
+
+    /// Releases all shard locks in reverse order (`31..=0`) after `fork`.
+    ///
+    /// # Safety
+    /// Paired with [`lock_for_fork`].
+    #[cfg(all(unix, not(miri)))]
+    unsafe fn unlock_for_fork(&self) {
+        for s in self.shards.iter().rev() {
+            // SAFETY: caller's contract.
+            unsafe { s.unlock_raw() };
+        }
+    }
+
+    /// Unmaps all chunks owned by a standalone test `BatchPool`.
+    ///
+    /// # Safety
+    /// No slab from this pool is live or referenced anywhere.
+    #[cfg(test)]
+    unsafe fn unmap_all(&self) {
+        let len = self.chunks_len.load(Acquire).min(MAX_BATCH_CHUNKS);
+        let chunk_bytes = self.chunk_slabs * core::mem::size_of::<RemoteBatch>();
+        for slot in self.chunks.iter().take(len) {
+            let p = slot.swap(ptr::null_mut(), AcqRel);
+            if let Some(nn) = NonNull::new(p) {
+                // SAFETY: mapped with `os::map_aligned(chunk_bytes, os::PAGE)`.
+                unsafe { os::unmap(nn, chunk_bytes, os::PAGE) };
+            }
+        }
+    }
+}
+
+/// Pops up to `want` [`RemoteBatch`] slabs from [`BATCH_POOL`].
+pub(crate) fn pop_batch_bulk(hint: usize, want: usize) -> (*mut RemoteBatch, usize) {
+    BATCH_POOL.pop_bulk(hint, want)
+}
+
+/// Returns `count` linked [`RemoteBatch`] slabs (`head..=tail`) to [`BATCH_POOL`].
+///
+/// # Safety
+/// `head..=tail` is a well-formed list of `count` slabs originally from [`BATCH_POOL`].
+pub(crate) unsafe fn push_batch_bulk(
+    hint: usize,
+    head: *mut RemoteBatch,
+    tail: *mut RemoteBatch,
+    count: usize,
+) {
+    // SAFETY: caller's contract.
+    unsafe { BATCH_POOL.push_bulk(hint, head, tail, count) }
+}
+
+/// Locks a single `BATCH_POOL` shard for fork-safety testing.
+///
+/// # Safety
+/// Paired with [`unlock_batch_shard_for_test`].
+#[cfg(all(test, unix, not(miri)))]
+pub(crate) unsafe fn lock_batch_shard_for_test(idx: usize) {
+    // SAFETY: caller's contract.
+    unsafe { BATCH_POOL.shards[idx & (BATCH_SHARDS - 1)].lock_raw() }
+}
+
+/// Unlocks a single `BATCH_POOL` shard locked by [`lock_batch_shard_for_test`].
+///
+/// # Safety
+/// Paired with [`lock_batch_shard_for_test`].
+#[cfg(all(test, unix, not(miri)))]
+pub(crate) unsafe fn unlock_batch_shard_for_test(idx: usize) {
+    // SAFETY: caller's contract.
+    unsafe { BATCH_POOL.shards[idx & (BATCH_SHARDS - 1)].unlock_raw() }
+}
+
+/// Takes the arena registry lock and all [`BATCH_POOL`] shard locks before `fork`
+/// in strict global order: `ArenaPool -> BATCH_POOL[0..32]`.
 ///
 /// # Safety
 /// Must be paired with [`unlock_for_fork`] in parent and child.
 #[cfg(all(unix, not(miri)))]
 pub(crate) unsafe fn lock_for_fork() {
     // SAFETY: caller's contract.
-    unsafe { POOL.lock_raw() }
+    unsafe {
+        POOL.lock_raw();
+        BATCH_POOL.lock_for_fork();
+    }
 }
 
-/// Releases the arena registry lock after `fork`.
+/// Releases [`BATCH_POOL`] shard locks and the arena registry lock after `fork`
+/// in reverse order.
 ///
 /// # Safety
 /// Paired with [`lock_for_fork`].
 #[cfg(all(unix, not(miri)))]
 pub(crate) unsafe fn unlock_for_fork() {
     // SAFETY: caller's contract.
-    unsafe { POOL.unlock_raw() }
+    unsafe {
+        BATCH_POOL.unlock_for_fork();
+        POOL.unlock_raw();
+    }
 }
 
 /// Allocates `k` (`1..=MAX_ARENA_SPAN`) contiguous 1 MiB chunks from a shared
@@ -682,5 +1007,127 @@ mod tests {
             th.join().unwrap();
         }
         ShardAlloc::trim();
+    }
+
+    #[test]
+    fn batch_pool_bulk_steal_and_max_slabs_cap_work_under_miri() {
+        let pool = BatchPool::new(8, 4);
+        assert_eq!(pool.pop_bulk(0, 0), (ptr::null_mut(), 0));
+        assert_eq!(pool.allocated_slabs.load(Relaxed), 0);
+        // Pop 3 from shard 0: maps 1 chunk of 4, gives 3, puts 1 on shard 0.
+        let (h1, n1) = pool.pop_bulk(0, 3);
+        assert_eq!(n1, 3);
+        assert!(!h1.is_null());
+        // Pop 2 from shard 5: steals the 1 remaining slab from shard 0 without mapping chunk 2!
+        let (h2, n2) = pool.pop_bulk(5, 2);
+        assert_eq!(n2, 1);
+        assert_eq!(pool.allocated_slabs.load(Relaxed), 4);
+        // Pop 4 from shard 7: maps chunk 2 (now at max_slabs = 8).
+        let (h3, n3) = pool.pop_bulk(7, 4);
+        assert_eq!(n3, 4);
+        assert_eq!(pool.allocated_slabs.load(Relaxed), 8);
+        // Pool is now empty and at max_slabs cap: must return (null, 0) cleanly!
+        let (h_empty, n_empty) = pool.pop_bulk(11, 4);
+        assert_eq!(n_empty, 0);
+        assert!(h_empty.is_null());
+
+        // Return h1 (3 slabs) to shard 3, then steal all 3 from shard 19.
+        // SAFETY: `h1` is a valid linked list of 3 slabs from `pool`.
+        unsafe {
+            let mut tail = h1;
+            let mut cnt = 1;
+            while !(*tail).next.is_null() {
+                tail = (*tail).next.cast();
+                cnt += 1;
+            }
+            assert_eq!(cnt, 3);
+            pool.push_bulk(3, h1, tail, 3);
+        }
+        let (h4, n4) = pool.pop_bulk(19, 8);
+        assert_eq!(n4, 3);
+        assert!(!h4.is_null());
+
+        // Return all slabs and unmap cleanly so Miri reports zero leaks.
+        // SAFETY: all 8 slabs are owned exclusively here; no external references remain.
+        unsafe {
+            let _ = (h2, h3, h4);
+            pool.unmap_all();
+        }
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn batch_pool_multithreaded_producer_consumer_churn() {
+        use std::sync::Arc;
+        struct OwnedPool(BatchPool);
+        impl Drop for OwnedPool {
+            fn drop(&mut self) {
+                // SAFETY: all worker threads joined before drop.
+                unsafe { self.0.unmap_all() };
+            }
+        }
+        struct SentBatch(*mut RemoteBatch, usize);
+        // SAFETY: transfers exclusive ownership of a linked list of `RemoteBatch` slabs.
+        unsafe impl Send for SentBatch {}
+        let pool = Arc::new(OwnedPool(BatchPool::new(128, 16)));
+        let (tx, rx) = std::sync::mpsc::channel::<SentBatch>();
+        // 4 consumer threads pop batches on shards 0..4 and send them to 4 producer threads
+        // that push them back on shards 16..20 (forcing heavy cross-shard stealing).
+        let mut handles = Vec::new();
+        for c in 0..4usize {
+            let pool = pool.clone();
+            let tx = tx.clone();
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..500 {
+                    let (start, n) = pool.0.pop_bulk(c, 4);
+                    if n == 0 {
+                        std::thread::yield_now();
+                        continue;
+                    }
+                    // Verify list integrity and send head+count to pushers.
+                    let mut h = start;
+                    let mut count = 0usize;
+                    // SAFETY: exclusively owned slabs from `pool`.
+                    unsafe {
+                        while !h.is_null() {
+                            (*h).count = c;
+                            h = (*h).next.cast();
+                            count += 1;
+                        }
+                    }
+                    assert_eq!(count, n);
+                    tx.send(SentBatch(start, n)).unwrap();
+                }
+            }));
+        }
+        drop(tx);
+        let rx = Arc::new(std::sync::Mutex::new(rx));
+        for p in 0..4usize {
+            let pool = pool.clone();
+            let rx = rx.clone();
+            handles.push(std::thread::spawn(move || {
+                loop {
+                    let msg = rx.lock().unwrap().recv();
+                    let Ok(SentBatch(head, n)) = msg else { break };
+                    // SAFETY: valid chain of `n` slabs transferred across channel.
+                    unsafe {
+                        let mut tail = head;
+                        let mut cnt = 1;
+                        while !(*tail).next.is_null() {
+                            tail = (*tail).next.cast();
+                            cnt += 1;
+                        }
+                        assert_eq!(cnt, n);
+                        pool.0.push_bulk(16 + p, head, tail, n);
+                    }
+                }
+            }));
+        }
+        for th in handles {
+            th.join().unwrap();
+        }
+        // Verify every allocated slab is back in the shards.
+        let total_free: usize = pool.0.shards.iter().map(|s| s.count.load(Relaxed)).sum();
+        assert_eq!(total_free, pool.0.allocated_slabs.load(Relaxed));
     }
 }

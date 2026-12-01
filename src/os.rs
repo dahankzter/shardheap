@@ -37,15 +37,20 @@ mod imp {
         );
         let total = size.checked_add(align - PAGE)?;
         // SAFETY: anonymous private mapping, no aliasing with existing memory.
+        // Preserves `errno` so fallback paths (e.g. `BatchPool::pop_bulk` during
+        // `free()` or `ArenaPool` 64 MiB -> 1 MiB fallback) never clobber caller
+        // `errno` on `MAP_FAILED`; C `malloc` sets `ENOMEM` explicitly on OOM.
         let raw = unsafe {
-            libc::mmap(
-                ptr::null_mut(),
-                total,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            )
+            preserving_errno(|| {
+                libc::mmap(
+                    ptr::null_mut(),
+                    total,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            })
         };
         if raw == libc::MAP_FAILED {
             return None;
