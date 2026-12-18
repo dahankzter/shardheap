@@ -9,7 +9,7 @@ use core::ptr::NonNull;
 /// OS page size assumed for alignment and rounding.
 pub(crate) const PAGE: usize = 4096;
 
-#[cfg(all(target_os = "linux", not(miri)))]
+#[cfg(all(feature = "std", target_os = "linux", not(miri)))]
 mod imp {
     use super::PAGE;
     use core::ptr::{self, NonNull};
@@ -175,7 +175,7 @@ mod imp {
     }
 }
 
-#[cfg(not(all(target_os = "linux", not(miri))))]
+#[cfg(all(feature = "std", not(all(target_os = "linux", not(miri)))))]
 mod imp {
     use core::ptr::NonNull;
     // `System`, not the global allocator: that may be shardheap itself.
@@ -224,9 +224,137 @@ mod imp {
     }
 }
 
-pub(crate) use imp::{
-    advise_huge, map_aligned, now_ms, purge, remap, remap_in_place, reserve, unmap, unreserve,
-};
+#[cfg(not(feature = "std"))]
+mod bare_metal {
+    use core::ptr::{self, NonNull};
+    use core::sync::atomic::{AtomicPtr, Ordering};
+
+    /// Platform hooks supplying physical/virtual memory pages, a millisecond
+    /// monotonic clock, and a per-CPU shard pointer slot in `#![no_std]`
+    /// bare-metal environments.
+    ///
+    /// Register once during early boot via [`register_bare_metal_backend`]
+    /// before using [`Os`](crate::Os), [`LocalHeap::new`](crate::LocalHeap::new),
+    /// [`Arena::new`](crate::Arena::new), or [`ShardAlloc`](crate::ShardAlloc).
+    /// Note that [`LocalHeap::with_region`](crate::LocalHeap::with_region) does
+    /// not require a registered backend unless `Os` or `ShardAlloc` is also used.
+    #[derive(Clone, Copy, Debug)]
+    pub struct BareMetalBackend {
+        /// Maps `size` bytes (a nonzero multiple of 4096) aligned to `align`
+        /// (a power of two `>= 4096`), guaranteed zero-initialized.
+        ///
+        /// Must be safe to call concurrently from multiple CPUs and must never
+        /// re-enter `ShardAlloc`. Returns `None` on out-of-memory.
+        pub map_aligned: unsafe fn(size: usize, align: usize) -> Option<NonNull<u8>>,
+        /// Releases a mapping previously returned by `map_aligned` with the
+        /// exact `size` and `align`.
+        pub unmap: unsafe fn(ptr: NonNull<u8>, size: usize, align: usize),
+        /// Returns monotonic uptime in milliseconds for idle-segment purge
+        /// epochs. Returning `0` disables time-based purging cleanly.
+        pub now_ms: fn() -> u64,
+        /// Reads the current CPU's `ShardAlloc` record pointer. Must return
+        /// null before the first `set_current_shard` call on this CPU.
+        pub current_shard: fn() -> *mut (),
+        /// Stores the current CPU's `ShardAlloc` record pointer (for example
+        /// into a per-CPU control block via `%gs:0` or `TPIDR_EL1`).
+        pub set_current_shard: fn(*mut ()),
+        /// Optional fatal error handler invoked on allocator misuse or
+        /// unrecoverable metadata OOM. Panics if `None`.
+        pub on_fatal: Option<fn(&'static str) -> !>,
+    }
+
+    static BACKEND: AtomicPtr<BareMetalBackend> = AtomicPtr::new(ptr::null_mut());
+
+    /// Registers the active bare-metal OS backend.
+    ///
+    /// # Safety
+    /// - `backend` must remain valid for the rest of the program (`'static`).
+    /// - All function pointers in `backend` must uphold their documented
+    ///   contracts (zero-initialized aligned mappings, thread-safety across
+    ///   CPUs, and non-reentrancy into `ShardAlloc`).
+    /// - Must not be swapped while live mappings from a previous backend exist.
+    pub unsafe fn register_bare_metal_backend(backend: &'static BareMetalBackend) {
+        BACKEND.store(core::ptr::from_ref(backend).cast_mut(), Ordering::Release);
+    }
+
+    #[inline(always)]
+    fn backend() -> Option<&'static BareMetalBackend> {
+        let p = BACKEND.load(Ordering::Acquire);
+        if p.is_null() {
+            None
+        } else {
+            // SAFETY: `register_bare_metal_backend` only stores valid `&'static BareMetalBackend` pointers.
+            Some(unsafe { &*p })
+        }
+    }
+
+    pub(crate) unsafe fn map_aligned(size: usize, align: usize) -> Option<NonNull<u8>> {
+        let b = backend()?;
+        // SAFETY: caller upholds `size` and `align` preconditions; backend upholds mapping contract.
+        unsafe { (b.map_aligned)(size, align) }
+    }
+
+    pub(crate) unsafe fn unmap(p: NonNull<u8>, size: usize, align: usize) {
+        if let Some(b) = backend() {
+            // SAFETY: caller passes a live mapping created by `map_aligned`.
+            unsafe { (b.unmap)(p, size, align) }
+        }
+    }
+
+    pub(crate) unsafe fn remap(_p: NonNull<u8>, _old: usize, _new: usize) -> Option<NonNull<u8>> {
+        None
+    }
+
+    pub(crate) unsafe fn remap_in_place(_p: NonNull<u8>, _old: usize, _new: usize) -> bool {
+        false
+    }
+
+    pub(crate) unsafe fn purge(_p: NonNull<u8>, _size: usize) -> bool {
+        false
+    }
+
+    pub(crate) unsafe fn advise_huge(_p: NonNull<u8>, _size: usize, _huge: bool) {}
+
+    pub(crate) fn now_ms() -> u64 {
+        backend().map_or(0, |b| (b.now_ms)())
+    }
+
+    #[inline(always)]
+    pub(crate) fn current_shard() -> *mut () {
+        backend().map_or(ptr::null_mut(), |b| (b.current_shard)())
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_current_shard(ptr: *mut ()) {
+        if let Some(b) = backend() {
+            (b.set_current_shard)(ptr);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn fatal(msg: &'static str) -> ! {
+        if let Some(b) = backend()
+            && let Some(handler) = b.on_fatal
+        {
+            handler(msg)
+        }
+        panic!("{msg}")
+    }
+}
+
+#[cfg(not(feature = "std"))]
+pub use bare_metal::{BareMetalBackend, register_bare_metal_backend};
+
+#[cfg(not(feature = "std"))]
+use bare_metal as imp;
+
+#[cfg(not(feature = "std"))]
+pub(crate) use bare_metal::{current_shard, fatal, set_current_shard};
+
+pub(crate) use imp::{advise_huge, map_aligned, now_ms, purge, remap, remap_in_place, unmap};
+#[cfg(feature = "std")]
+pub(crate) use imp::{reserve, unreserve};
 
 use core::alloc::{AllocError, Allocator, Layout};
 
@@ -272,9 +400,168 @@ unsafe impl Allocator for Os {
 
 /// Whether `remap` can ever succeed on this platform.
 #[allow(dead_code)]
-pub(crate) const CAN_REMAP: bool = cfg!(all(target_os = "linux", not(miri)));
+pub(crate) const CAN_REMAP: bool = cfg!(all(feature = "std", target_os = "linux", not(miri)));
 
 #[allow(dead_code)]
 fn _assert_signatures() {
     let _: unsafe fn(usize, usize) -> Option<NonNull<u8>> = map_aligned;
+}
+
+#[cfg(all(test, not(feature = "std")))]
+mod bare_metal_tests {
+    use super::*;
+    use crate::{Arena, LocalHeap, ShardAlloc, StackArena};
+    use core::alloc::{Allocator, GlobalAlloc, Layout};
+    use core::cell::Cell;
+    use core::mem::MaybeUninit;
+    use core::ptr;
+    use core::sync::atomic::{AtomicU64, Ordering};
+    use std::alloc::System;
+
+    static TEST_CLOCK_MS: AtomicU64 = AtomicU64::new(1);
+
+    std::thread_local! {
+        static SIM_PER_CPU_SHARD: Cell<*mut ()> = const { Cell::new(ptr::null_mut()) };
+    }
+
+    unsafe fn sim_map_aligned(size: usize, align: usize) -> Option<NonNull<u8>> {
+        let layout = Layout::from_size_align(size, align).ok()?;
+        // SAFETY: `size > 0` and valid layout.
+        NonNull::new(unsafe { System.alloc_zeroed(layout) })
+    }
+
+    unsafe fn sim_unmap(ptr: NonNull<u8>, size: usize, align: usize) {
+        // SAFETY: `ptr` was mapped by `sim_map_aligned` with `(size, align)`.
+        unsafe { System.dealloc(ptr.as_ptr(), Layout::from_size_align_unchecked(size, align)) }
+    }
+
+    fn sim_now_ms() -> u64 {
+        TEST_CLOCK_MS.load(Ordering::Relaxed)
+    }
+
+    fn sim_current_shard() -> *mut () {
+        SIM_PER_CPU_SHARD.with(Cell::get)
+    }
+
+    fn sim_set_current_shard(ptr: *mut ()) {
+        SIM_PER_CPU_SHARD.with(|c| c.set(ptr));
+    }
+
+    static SIM_BACKEND: BareMetalBackend = BareMetalBackend {
+        map_aligned: sim_map_aligned,
+        unmap: sim_unmap,
+        now_ms: sim_now_ms,
+        current_shard: sim_current_shard,
+        set_current_shard: sim_set_current_shard,
+        on_fatal: None,
+    };
+
+    fn ensure_backend() {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| {
+            // SAFETY: `SIM_BACKEND` is `'static`, thread-safe, and never re-enters `ShardAlloc`.
+            unsafe { register_bare_metal_backend(&SIM_BACKEND) };
+        });
+    }
+
+    #[test]
+    fn local_heap_with_region_works_over_bare_metal_backend() {
+        ensure_backend();
+        let heap = LocalHeap::with_region(4 << 20, crate::HugePages::Auto).unwrap();
+        let mut v: std::vec::Vec<u64, &LocalHeap> = std::vec::Vec::new_in(&heap);
+        for i in 0..2000u64 {
+            v.push(i * 7);
+        }
+        assert_eq!(v.len(), 2000);
+        assert_eq!(v[1999], 1999 * 7);
+        assert!(heap.in_region(v.as_ptr().cast()));
+
+        let arena = Arena::new_in(&heap);
+        let a_block = arena
+            .allocate(Layout::from_size_align(512, 64).unwrap())
+            .unwrap();
+        assert_eq!(a_block.as_ptr().cast::<u8>().addr() % 64, 0);
+
+        let reap = heap.reap();
+        let r_block = reap
+            .allocate(Layout::from_size_align(256, 16).unwrap())
+            .unwrap();
+        // SAFETY: allocated from `reap` above.
+        unsafe { reap.deallocate(r_block.cast(), Layout::from_size_align(256, 16).unwrap()) };
+
+        let mut stack_buf = [MaybeUninit::<u8>::uninit(); 256];
+        let stack_arena = StackArena::with_fallback(&mut stack_buf, &heap);
+        let s1 = stack_arena
+            .allocate(Layout::from_size_align(128, 8).unwrap())
+            .unwrap();
+        assert!(stack_arena.contains(s1.as_ptr().cast()));
+        let s2 = stack_arena
+            .allocate(Layout::from_size_align(512, 8).unwrap())
+            .unwrap();
+        assert!(!stack_arena.contains(s2.as_ptr().cast()));
+        // SAFETY: allocated above.
+        unsafe {
+            stack_arena.deallocate(s2.cast(), Layout::from_size_align(512, 8).unwrap());
+            stack_arena.deallocate(s1.cast(), Layout::from_size_align(128, 8).unwrap());
+        }
+    }
+
+    #[test]
+    fn bare_metal_backend_supports_local_heap_arena_and_cross_core_shard_alloc() {
+        ensure_backend();
+
+        // 1. LocalHeap::new and Arena::new via BareMetalBackend.
+        let heap = LocalHeap::new();
+        let l64 = Layout::from_size_align(64, 64).unwrap();
+        let p = heap.allocate(l64).unwrap();
+        assert_eq!(p.as_ptr().cast::<u8>().addr() % 64, 0);
+        // SAFETY: allocated above.
+        unsafe { heap.deallocate(p.cast(), l64) };
+        heap.trim();
+
+        let arena = Arena::new();
+        let ab = arena
+            .allocate(Layout::from_size_align(1024, 16).unwrap())
+            .unwrap();
+        assert!(ab.len() >= 1024);
+
+        // 2. ShardAlloc GlobalAlloc + Allocator + cross-core remote frees.
+        let alloc = ShardAlloc::new();
+        let g_layout = Layout::from_size_align(192, 16).unwrap();
+        // SAFETY: nonzero size layout.
+        let g_ptr = unsafe { alloc.alloc_zeroed(g_layout) };
+        assert!(!g_ptr.is_null());
+        // SAFETY: valid zeroed block of `g_layout.size()` bytes.
+        let slice = unsafe { core::slice::from_raw_parts(g_ptr, g_layout.size()) };
+        assert!(slice.iter().all(|&b| b == 0));
+        // SAFETY: live ShardAlloc block.
+        assert!(unsafe { ShardAlloc::usable_size(NonNull::new(g_ptr).unwrap()) } >= 192);
+        // SAFETY: live ShardAlloc block allocated with `g_layout`.
+        unsafe { alloc.dealloc(g_ptr, g_layout) };
+
+        // Spawn simulated second CPU core: allocate on core A, free on core B.
+        struct SendPtr(NonNull<u8>, Layout);
+        // SAFETY: ownership transferred exclusively to receiver thread.
+        unsafe impl Send for SendPtr {}
+
+        let mut ptrs = std::vec::Vec::new();
+        for sz in [16usize, 64, 256, 2048, 65536] {
+            let l = Layout::from_size_align(sz, 16).unwrap();
+            let b = alloc.allocate(l).unwrap();
+            ptrs.push(SendPtr(b.cast(), l));
+        }
+
+        let handle = std::thread::spawn(move || {
+            let remote_alloc = ShardAlloc::new();
+            for SendPtr(ptr, layout) in ptrs {
+                // SAFETY: valid live ShardAlloc blocks transferred from owner core.
+                unsafe { remote_alloc.deallocate(ptr, layout) };
+            }
+            ShardAlloc::park_current_core();
+        });
+        handle.join().unwrap();
+
+        ShardAlloc::maintain();
+        ShardAlloc::trim();
+    }
 }

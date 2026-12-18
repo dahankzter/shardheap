@@ -1,12 +1,15 @@
 //! [`StackArena`]: bump allocation from a caller-provided buffer, typically on the
 //! stack, with a fallback allocator once the buffer is full.
 
+#[cfg(not(feature = "alloc"))]
+use crate::Os as DefaultFallback;
+#[cfg(feature = "alloc")]
+use alloc::alloc::Global as DefaultFallback;
 use core::alloc::{AllocError, Allocator, Layout};
 use core::cell::Cell;
 use core::marker::PhantomData;
 use core::mem::MaybeUninit;
 use core::ptr::{self, NonNull};
-use std::alloc::Global;
 
 /// A bump arena over a borrowed buffer. Scratch collections live in the buffer
 /// (usually a local array) with no heap traffic; requests that do not fit go to the
@@ -40,7 +43,7 @@ use std::alloc::Global;
 ///     v
 /// };
 /// ```
-pub struct StackArena<'buf, A: Allocator = Global> {
+pub struct StackArena<'buf, A: Allocator = DefaultFallback> {
     start: *mut u8,
     end: *mut u8,
     /// Next free byte.
@@ -51,10 +54,11 @@ pub struct StackArena<'buf, A: Allocator = Global> {
     _buf: PhantomData<&'buf mut [MaybeUninit<u8>]>,
 }
 
-impl<'buf> StackArena<'buf> {
+#[cfg(feature = "alloc")]
+impl<'buf> StackArena<'buf, alloc::alloc::Global> {
     /// An arena over `buf`, falling back to the global allocator.
     pub fn new(buf: &'buf mut [MaybeUninit<u8>]) -> Self {
-        Self::with_fallback(buf, Global)
+        Self::with_fallback(buf, alloc::alloc::Global)
     }
 }
 
@@ -207,7 +211,7 @@ unsafe impl<A: Allocator> Allocator for StackArena<'_, A> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
 

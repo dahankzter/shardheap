@@ -310,7 +310,7 @@ unsafe impl Allocator for Reap<'_> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
 

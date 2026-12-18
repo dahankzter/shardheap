@@ -14,8 +14,13 @@ exclude = ["/target*", "/.github", "/malloc"]
 [workspace]
 members = ["malloc"]
 
+[features]
+default = ["std"]
+std = ["alloc", "dep:libc"]
+alloc = []
+
 [dependencies]
-libc = "0.2"
+libc = { version = "0.2", optional = true }
 
 [dev-dependencies]
 criterion = "0.8"
@@ -30,9 +35,39 @@ loom = "0.7"
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)', 'cfg(alloc_mimalloc)'] }
 
+[[example]]
+name = "fragmentation"
+required-features = ["std"]
+
+[[example]]
+name = "request_mix"
+required-features = ["std"]
+
+[[example]]
+name = "thp"
+required-features = ["std"]
+
+[[test]]
+name = "cross"
+required-features = ["std"]
+
+[[test]]
+name = "global"
+required-features = ["std"]
+
+[[test]]
+name = "model"
+required-features = ["std"]
+
 [[bench]]
 name = "alloc"
 harness = false
+required-features = ["std"]
+
+[[bench]]
+name = "cross"
+harness = false
+required-features = ["std"]
 
 [profile.release]
 lto = "fat"
@@ -42,7 +77,3 @@ codegen-units = 1
 lto = "thin"
 codegen-units = 1
 debug = true
-
-[[bench]]
-name = "cross"
-harness = false

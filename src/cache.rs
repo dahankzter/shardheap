@@ -36,12 +36,13 @@ pub(crate) const MAX_ARENA_SPAN: usize = 32;
 const MAX_ARENAS: usize = 128;
 /// Arena alignment (`2 MiB`) so every even/odd chunk pair aligns to a 2 MiB THP
 /// and every single chunk aligns to `SEGMENT_SIZE` (`1 MiB`).
-#[cfg(not(miri))]
+#[cfg(all(feature = "std", not(miri)))]
 const ARENA_ALIGN: usize = 2 << 20;
 /// Idle timeout for unmapping completely empty arenas, in milliseconds.
+#[cfg_attr(any(miri, not(feature = "std")), allow(dead_code))]
 const ARENA_IDLE_MS: u64 = 1000;
 /// Minimum interval between background idle sweeps, in milliseconds.
-#[cfg(not(miri))]
+#[cfg(all(feature = "std", not(miri)))]
 const SWEEP_INTERVAL_MS: u64 = 200;
 
 const _: () = assert!(SEGMENT_SIZE == (1 << 20));
@@ -57,7 +58,7 @@ pub(crate) enum ArenaKind {
 }
 
 #[repr(align(64))]
-#[cfg_attr(miri, allow(dead_code))]
+#[cfg_attr(any(miri, not(feature = "std")), allow(dead_code))]
 struct ArenaSlot {
     /// Bit `i` set: chunk `i` is allocated (or temporarily claimed by a sweep).
     /// `!0u64` while inactive/unmapped so lock-free scans never claim from it.
@@ -73,7 +74,7 @@ struct ArenaSlot {
     kind: AtomicU8,
 }
 
-#[cfg_attr(miri, allow(dead_code))]
+#[cfg_attr(any(miri, not(feature = "std")), allow(dead_code))]
 impl ArenaSlot {
     const fn new() -> Self {
         ArenaSlot {
@@ -86,7 +87,7 @@ impl ArenaSlot {
     }
 }
 
-#[cfg_attr(miri, allow(dead_code))]
+#[cfg_attr(any(miri, not(feature = "std")), allow(dead_code))]
 struct ArenaPool {
     /// Guards arena creation, `active_hi` updates, sweep selection, and `fork`.
     /// Never taken on lock-free chunk alloc, free, grow, or shrink; never held
@@ -99,9 +100,9 @@ struct ArenaPool {
     slots: [ArenaSlot; MAX_ARENAS],
 }
 
-#[cfg(not(miri))]
+#[cfg(all(feature = "std", not(miri)))]
 static POOL: ArenaPool = ArenaPool::new(SEGMENT_SIZE, ARENA_ALIGN);
-#[cfg(not(miri))]
+#[cfg(all(feature = "std", not(miri)))]
 static LAST_SWEEP_MS: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
@@ -109,12 +110,15 @@ fn wait(spins: &mut u32) {
     if *spins < 64 {
         core::hint::spin_loop();
     } else {
+        #[cfg(feature = "std")]
         std::thread::yield_now();
+        #[cfg(not(feature = "std"))]
+        core::hint::spin_loop();
     }
     *spins += 1;
 }
 
-#[cfg_attr(miri, allow(dead_code))]
+#[cfg_attr(any(miri, not(feature = "std")), allow(dead_code))]
 impl ArenaPool {
     const fn new(chunk_size: usize, arena_align: usize) -> Self {
         ArenaPool {
@@ -665,7 +669,7 @@ impl BatchPool {
     ///
     /// # Safety
     /// Paired with [`unlock_for_fork`].
-    #[cfg(all(unix, not(miri)))]
+    #[cfg(all(feature = "std", unix, not(miri)))]
     unsafe fn lock_for_fork(&self) {
         for s in &self.shards {
             // SAFETY: caller's contract.
@@ -677,7 +681,7 @@ impl BatchPool {
     ///
     /// # Safety
     /// Paired with [`lock_for_fork`].
-    #[cfg(all(unix, not(miri)))]
+    #[cfg(all(feature = "std", unix, not(miri)))]
     unsafe fn unlock_for_fork(&self) {
         for s in self.shards.iter().rev() {
             // SAFETY: caller's contract.
@@ -689,7 +693,7 @@ impl BatchPool {
     ///
     /// # Safety
     /// No slab from this pool is live or referenced anywhere.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "std"))]
     unsafe fn unmap_all(&self) {
         let len = self.chunks_len.load(Acquire).min(MAX_BATCH_CHUNKS);
         let chunk_bytes = self.chunk_slabs * core::mem::size_of::<RemoteBatch>();
@@ -726,7 +730,7 @@ pub(crate) unsafe fn push_batch_bulk(
 ///
 /// # Safety
 /// Paired with [`unlock_batch_shard_for_test`].
-#[cfg(all(test, unix, not(miri)))]
+#[cfg(all(test, feature = "std", unix, not(miri)))]
 pub(crate) unsafe fn lock_batch_shard_for_test(idx: usize) {
     // SAFETY: caller's contract.
     unsafe { BATCH_POOL.shards[idx & (BATCH_SHARDS - 1)].lock_raw() }
@@ -736,7 +740,7 @@ pub(crate) unsafe fn lock_batch_shard_for_test(idx: usize) {
 ///
 /// # Safety
 /// Paired with [`lock_batch_shard_for_test`].
-#[cfg(all(test, unix, not(miri)))]
+#[cfg(all(test, feature = "std", unix, not(miri)))]
 pub(crate) unsafe fn unlock_batch_shard_for_test(idx: usize) {
     // SAFETY: caller's contract.
     unsafe { BATCH_POOL.shards[idx & (BATCH_SHARDS - 1)].unlock_raw() }
@@ -747,7 +751,7 @@ pub(crate) unsafe fn unlock_batch_shard_for_test(idx: usize) {
 ///
 /// # Safety
 /// Must be paired with [`unlock_for_fork`] in parent and child.
-#[cfg(all(unix, not(miri)))]
+#[cfg(all(feature = "std", unix, not(miri)))]
 pub(crate) unsafe fn lock_for_fork() {
     // SAFETY: caller's contract.
     unsafe {
@@ -761,7 +765,7 @@ pub(crate) unsafe fn lock_for_fork() {
 ///
 /// # Safety
 /// Paired with [`lock_for_fork`].
-#[cfg(all(unix, not(miri)))]
+#[cfg(all(feature = "std", unix, not(miri)))]
 pub(crate) unsafe fn unlock_for_fork() {
     // SAFETY: caller's contract.
     unsafe {
@@ -773,52 +777,52 @@ pub(crate) unsafe fn unlock_for_fork() {
 /// Allocates `k` (`1..=MAX_ARENA_SPAN`) contiguous 1 MiB chunks from a shared
 /// 64 MiB arena of `kind`. Returns `(base, arena_idx, first_chunk, all_zero)`.
 pub(crate) fn alloc_chunks(kind: ArenaKind, k: usize) -> Option<(NonNull<u8>, u16, u8, bool)> {
-    #[cfg(miri)]
+    #[cfg(any(miri, not(feature = "std")))]
     {
         let _ = (kind, k);
-        return None;
+        None
     }
-    #[cfg(not(miri))]
+    #[cfg(all(feature = "std", not(miri)))]
     POOL.alloc_chunks_inner(kind, k)
 }
 
 /// Returns `k` contiguous 1 MiB chunks to their shared arena (lock-free).
 pub(crate) fn free_chunks(arena_idx: u16, first: u8, k: usize) {
-    #[cfg(miri)]
+    #[cfg(any(miri, not(feature = "std")))]
     {
         let _ = (arena_idx, first, k);
     }
-    #[cfg(not(miri))]
+    #[cfg(all(feature = "std", not(miri)))]
     POOL.free_chunks_at(arena_idx, first, k, os::now_ms());
 }
 
 /// Attempts to extend an arena allocation `[first..first + k1)` in place to
 /// `[first..first + k2)` via a single atomic CAS.
 pub(crate) fn try_grow_chunks(arena_idx: u16, first: u8, k1: usize, k2: usize) -> bool {
-    #[cfg(miri)]
+    #[cfg(any(miri, not(feature = "std")))]
     {
         let _ = (arena_idx, first, k1, k2);
-        return false;
+        false
     }
-    #[cfg(not(miri))]
+    #[cfg(all(feature = "std", not(miri)))]
     POOL.try_grow_chunks_inner(arena_idx, first, k1, k2)
 }
 
 /// Releases the trailing chunks `[first + k2..first + k1)` of an arena
 /// allocation in place (lock-free).
 pub(crate) fn shrink_chunks(arena_idx: u16, first: u8, k1: usize, k2: usize) {
-    #[cfg(miri)]
+    #[cfg(any(miri, not(feature = "std")))]
     {
         let _ = (arena_idx, first, k1, k2);
     }
-    #[cfg(not(miri))]
+    #[cfg(all(feature = "std", not(miri)))]
     POOL.shrink_chunks_inner(arena_idx, first, k1, k2);
 }
 
 /// Rate-limited background sweep: unmaps arenas empty past `ARENA_IDLE_MS` and
 /// purges idle chunks (`2 MiB`-aligned pairs for `Huge` arenas) outside lock.
 pub(crate) fn maybe_sweep() {
-    #[cfg(not(miri))]
+    #[cfg(all(feature = "std", not(miri)))]
     {
         let now = os::now_ms();
         let last = LAST_SWEEP_MS.load(Relaxed);
@@ -838,11 +842,11 @@ pub(crate) fn maybe_sweep() {
 /// Unmaps all empty arenas and purges all dirty free chunks immediately
 /// (called by `ShardAlloc::trim`).
 pub(crate) fn purge_all() {
-    #[cfg(not(miri))]
+    #[cfg(all(feature = "std", not(miri)))]
     POOL.sweep_at(os::now_ms(), true);
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
     #[cfg(not(miri))]

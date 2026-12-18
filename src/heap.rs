@@ -125,16 +125,16 @@ pub struct Stats {
 
 /// The purge clock; unit tests freeze it to run epochs by hand, and move it
 /// on with `advance_clock` (per test thread: tests run in parallel).
-#[cfg(not(test))]
+#[cfg(not(all(test, feature = "std")))]
 use os::now_ms;
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 std::thread_local!(static TEST_NOW: core::cell::Cell<u64> = const { core::cell::Cell::new(0) });
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 fn now_ms() -> u64 {
     let _ = os::now_ms; // used outside tests
     TEST_NOW.with(|c| c.get())
 }
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 fn advance_clock(ms: u64) {
     TEST_NOW.with(|c| c.set(c.get() + ms));
 }
@@ -470,8 +470,13 @@ unsafe fn large_data(h: *mut LargeHeader) -> *mut u8 {
 #[inline(never)]
 #[cfg_attr(loom, allow(dead_code))]
 pub(crate) fn foreign_free() -> ! {
-    eprintln!("shardheap: block freed on a thread that does not own it");
-    std::process::abort()
+    #[cfg(feature = "std")]
+    {
+        eprintln!("shardheap: block freed on a thread that does not own it");
+        std::process::abort()
+    }
+    #[cfg(not(feature = "std"))]
+    os::fatal("shardheap: block freed on a thread that does not own it")
 }
 
 /// The usable size of the live `ShardAlloc` block at `p`, from metadata alone:
@@ -1889,7 +1894,7 @@ impl Inner {
     ///
     /// # Safety
     /// Every message of the list is as for `free_msg`.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "std"))]
     pub(crate) unsafe fn free_msgs(&mut self, mut m: Msg, limit: usize) -> Msg {
         let mut n = 0;
         while !m.is_null() && n < limit {
@@ -2591,7 +2596,7 @@ impl Inner {
                 !m.base.is_null() && m.size >= need && m.size <= limit
             })
             .min_by_key(|&i| self.large_cache[i].size)?;
-        let m = std::mem::replace(&mut self.large_cache[i], NO_MAP);
+        let m = core::mem::replace(&mut self.large_cache[i], NO_MAP);
         self.large_cache_bytes -= m.size;
         Some(m)
     }
@@ -2628,7 +2633,7 @@ impl Inner {
     }
 
     unsafe fn unmap_cached(&mut self, i: usize) {
-        let m = std::mem::replace(&mut self.large_cache[i], NO_MAP);
+        let m = core::mem::replace(&mut self.large_cache[i], NO_MAP);
         self.large_cache_bytes -= m.size;
         self.stats.mapped_bytes -= m.size;
         // SAFETY: an unused mapping of this heap with alignment `cache_large_align()`.
@@ -3114,7 +3119,7 @@ unsafe impl Allocator for LocalHeap {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
 

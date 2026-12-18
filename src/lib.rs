@@ -56,8 +56,15 @@
 //!
 //! See `DESIGN.md`.
 
+#![cfg_attr(not(feature = "std"), no_std)]
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs)]
+
+#[cfg(feature = "alloc")]
+extern crate alloc;
+
+#[cfg(all(test, not(feature = "std")))]
+extern crate std;
 
 mod arena;
 #[cfg(not(loom))]
@@ -77,6 +84,8 @@ mod stack;
 pub use arena::{Arena, ArenaStats};
 pub use heap::{HugePages, LocalHeap, Stats};
 pub use os::Os;
+#[cfg(not(feature = "std"))]
+pub use os::{BareMetalBackend, register_bare_metal_backend};
 pub use reap::Reap;
 #[cfg(not(loom))]
 pub use shard::ShardAlloc;

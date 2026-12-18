@@ -317,6 +317,7 @@ pub(crate) unsafe fn init_segment(base: NonNull<u8>) -> *mut Segment {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::vec::Vec;
 
     #[test]
     fn spans() {

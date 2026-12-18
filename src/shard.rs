@@ -1021,7 +1021,7 @@ unsafe extern "C" fn remote_free_flush_all(r: *mut Record) {
 #[cold]
 #[inline(never)]
 extern "C" fn remote_free(owner: *mut (), m: Msg, bytes: usize) {
-    let cur = CURRENT.with(Cell::get);
+    let cur = get_current();
     if owner.is_null() || cur == empty() || cur == torn() {
         return remote_free_slow(owner, m, bytes, cur);
     }
@@ -1118,6 +1118,7 @@ fn holds_nothing(r: *mut Record) -> bool {
     unsafe { !(*(*r).inner.get()).has_live_blocks() }
 }
 
+#[cfg(feature = "std")]
 thread_local! {
     /// The current thread's record, or the empty heap before its first use.
     /// Const and without a destructor, so reading it is a plain thread-local
@@ -1128,13 +1129,40 @@ thread_local! {
     static EXIT: ExitGuard = const { ExitGuard };
 }
 
+#[inline(always)]
+fn get_current() -> *mut Record {
+    #[cfg(feature = "std")]
+    {
+        CURRENT.with(Cell::get)
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        let p = os::current_shard().cast::<Record>();
+        if p.is_null() { empty() } else { p }
+    }
+}
+
+#[inline(always)]
+fn set_current_slot(r: *mut Record) {
+    #[cfg(feature = "std")]
+    {
+        CURRENT.with(|c| c.set(r));
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        os::set_current_shard(r.cast());
+    }
+}
+
 /// Returns the exiting thread's free memory to the OS. A heap with no live
 /// blocks ends with nothing mapped; one with live blocks keeps them, until a
 /// later thread-local destructor frees the last one, which trims it. `CURRENT`
 /// stays set: other thread-locals' destructors may still allocate and free on
 /// this thread after this one ran, and they keep using the same record.
+#[cfg(feature = "std")]
 struct ExitGuard;
 
+#[cfg(feature = "std")]
 impl Drop for ExitGuard {
     fn drop(&mut self) {
         exit_thread();
@@ -1148,7 +1176,7 @@ impl Drop for ExitGuard {
 /// across syscalls, then sweeps expired shared arenas.
 fn exit_thread() {
     if let Some(h) = existing() {
-        CURRENT.with(|c| c.set(torn()));
+        set_current_slot(torn());
         let r = h.cast::<Record>();
         // SAFETY: the current thread's record; `CURRENT` is already torn so
         // nothing on this thread can re-enter `r` while it is parked.
@@ -1167,7 +1195,7 @@ fn exit_thread() {
 /// registers `ExitGuard` too late for it to run, and would strand its record.
 /// A key set during another key's destructor is run again (up to
 /// `PTHREAD_DESTRUCTOR_ITERATIONS` rounds), so this one still parks it.
-#[cfg(all(unix, not(miri)))]
+#[cfg(all(feature = "std", unix, not(miri)))]
 mod exit_key {
     use core::sync::atomic::AtomicUsize;
     use core::sync::atomic::Ordering::{AcqRel, Acquire};
@@ -1228,7 +1256,7 @@ const _: () = assert!(
 /// forever. In the child, other threads' records stay active with nobody to
 /// drain them: their memory is leaked.
 fn fork_handlers() {
-    #[cfg(all(unix, not(miri)))]
+    #[cfg(all(feature = "std", unix, not(miri)))]
     {
         static DONE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
         unsafe extern "C" fn prepare() {
@@ -1262,7 +1290,10 @@ fn new_record() -> *mut Record {
     // SAFETY: RECORD_MAP_SIZE is a nonzero multiple of PAGE; PAGE alignment.
     // `os::map_aligned` returns zero-initialized memory (both on Linux and Miri).
     let Some(base) = (unsafe { os::map_aligned(RECORD_MAP_SIZE, PAGE) }) else {
-        std::alloc::handle_alloc_error(Layout::new::<Record>())
+        #[cfg(feature = "alloc")]
+        alloc::alloc::handle_alloc_error(Layout::new::<Record>());
+        #[cfg(not(feature = "alloc"))]
+        os::fatal("shardheap: failed to map shard record");
     };
     // SAFETY: the record fits in the mapping after `RECORD_OFFSET` (checked above).
     let r = unsafe { base.as_ptr().add(RECORD_OFFSET) }.cast::<Record>();
@@ -1307,7 +1338,7 @@ fn init_current() -> *mut Record {
     // made (none is expected; this guards re-entry) takes the torn path, a
     // parked record under the pool lock, instead of re-entering setup. The
     // pool lock is not held across anything that allocates.
-    CURRENT.with(|c| c.set(torn()));
+    set_current_slot(torn());
     let adopted = {
         let mut g = POOL.lock();
         let r = g
@@ -1321,13 +1352,16 @@ fn init_current() -> *mut Record {
 }
 
 fn set_current(r: *mut Record) -> *mut Record {
-    CURRENT.with(|c| c.set(r));
+    set_current_slot(r);
     // Registers the exit guard's destructor. Fails if this thread's Rust
     // thread-locals are already being destroyed (first use in a later
     // destructor); `exit_key` parks the record then.
-    let _ = EXIT.try_with(|_| ());
-    #[cfg(all(unix, not(miri)))]
-    exit_key::arm(r);
+    #[cfg(feature = "std")]
+    {
+        let _ = EXIT.try_with(|_| ());
+        #[cfg(all(unix, not(miri)))]
+        exit_key::arm(r);
+    }
     r
 }
 
@@ -1335,7 +1369,7 @@ fn set_current(r: *mut Record) -> *mut Record {
 /// `CURRENT` themselves and leave the first-use branch as one cold call, so
 /// they stay small enough to inline (`<&ShardAlloc as Allocator>` included).
 fn current() -> *mut Inner {
-    let mut r = CURRENT.with(Cell::get);
+    let mut r = get_current();
     if r == empty() {
         r = init_current();
     }
@@ -1349,7 +1383,7 @@ fn current() -> *mut Inner {
 /// block's owner stamp matches the empty heap).
 #[inline(always)]
 fn owner_this() -> *mut Inner {
-    CURRENT.with(Cell::get).cast::<Inner>()
+    get_current().cast::<Inner>()
 }
 
 /// `allocate` after the fast path on `this` found no block: the heap's slow
@@ -1370,7 +1404,7 @@ fn allocate_slow(mut this: *mut Inner, layout: Layout) -> Result<NonNull<[u8]>, 
 
 /// The current thread's heap, if it has one.
 fn existing() -> Option<*mut Inner> {
-    let r = CURRENT.with(Cell::get);
+    let r = get_current();
     // As in `current`: the record's own provenance.
     (r != empty() && r != torn()).then(|| r.cast::<Inner>())
 }
@@ -1498,7 +1532,7 @@ impl ShardAlloc {
     /// zeroed memory).
     #[doc(hidden)]
     pub fn _alloc_zeroed_exact(layout: Layout) -> *mut u8 {
-        if CURRENT.with(Cell::get) == torn() {
+        if get_current() == torn() {
             return match ShardAlloc::new().allocate(layout) {
                 Ok(b) => {
                     // SAFETY: a fresh block of at least `layout.size()` bytes.
@@ -1531,6 +1565,18 @@ impl ShardAlloc {
             unsafe { (*h).trim() }
         }
         crate::cache::purge_all();
+    }
+
+    /// Parks the current CPU's shard record into the shared pool, flushing all
+    /// pending remote-free batches and draining its inbox.
+    ///
+    /// Useful on bare metal before taking a CPU offline or between isolated
+    /// test phases. Calling `ShardAlloc` again on the same CPU after parking
+    /// falls back cleanly to the torn-down pool path until a new record is
+    /// installed.
+    #[cfg(not(feature = "std"))]
+    pub fn park_current_core() {
+        exit_thread();
     }
 }
 
@@ -1599,7 +1645,7 @@ unsafe impl Allocator for ShardAlloc {
     }
 
     fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-        if CURRENT.with(Cell::get) == torn() {
+        if get_current() == torn() {
             let b = self.allocate(layout)?;
             // SAFETY: a fresh block of `b.len()` bytes.
             unsafe { ptr::write_bytes(b.as_ptr().cast::<u8>(), 0, b.len()) };
@@ -1662,7 +1708,7 @@ unsafe impl Allocator for ShardAlloc {
 /// # Safety
 /// As `Allocator::grow`/`shrink`.
 unsafe fn resize(ptr: NonNull<u8>, old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {
-    if CURRENT.with(Cell::get) == torn() {
+    if get_current() == torn() {
         // After teardown: a new block and a free, both through the pool lock.
         let a = ShardAlloc::new();
         let b = a.allocate(new)?;
@@ -1690,7 +1736,7 @@ unsafe fn resize(ptr: NonNull<u8>, old: Layout, new: Layout) -> Result<NonNull<[
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 pub(crate) mod tests {
     use super::*;
 

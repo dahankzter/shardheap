@@ -412,7 +412,7 @@ unsafe impl<A: Allocator> Allocator for Arena<A> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
 

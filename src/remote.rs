@@ -146,7 +146,10 @@ fn wait(spins: &mut u32) {
     if *spins < 64 {
         core::hint::spin_loop();
     } else {
+        #[cfg(feature = "std")]
         std::thread::yield_now();
+        #[cfg(not(feature = "std"))]
+        core::hint::spin_loop();
     }
     *spins += 1;
 }
@@ -325,8 +328,10 @@ impl Transport for StackTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::boxed::Box;
     #[cfg(not(loom))]
     use std::collections::BTreeSet;
+    use std::vec::Vec;
 
     /// A test message: a boxed node whose first field is the link word.
     #[repr(C)]

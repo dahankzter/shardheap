@@ -11,89 +11,111 @@
 //! the bit is stable; it reaches a thread that frees the block by whatever
 //! handed the block over.
 
-use core::ptr::{self, NonNull};
-use core::sync::atomic::AtomicPtr;
-use core::sync::atomic::AtomicU64;
-use core::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
+#[cfg(feature = "std")]
+mod imp {
+    use core::ptr::{self, NonNull};
+    use core::sync::atomic::AtomicPtr;
+    use core::sync::atomic::AtomicU64;
+    use core::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
 
-use crate::os;
-use crate::segment::{SEGMENT_SIZE, Segment};
+    use crate::os;
+    use crate::segment::{SEGMENT_SIZE, Segment};
 
-/// Address bits the map covers.
-#[cfg(target_arch = "aarch64")]
-const ADDRESS_BITS: u32 = 48;
-#[cfg(not(target_arch = "aarch64"))]
-const ADDRESS_BITS: u32 = 47;
+    /// Address bits the map covers.
+    #[cfg(target_arch = "aarch64")]
+    const ADDRESS_BITS: u32 = 48;
+    #[cfg(not(target_arch = "aarch64"))]
+    const ADDRESS_BITS: u32 = 47;
 
-const SEGMENTS: usize = 1 << (ADDRESS_BITS - SEGMENT_SIZE.trailing_zeros());
-const WORDS: usize = SEGMENTS / 64;
-const MAP_BYTES: usize = WORDS * size_of::<u64>();
+    const SEGMENTS: usize = 1 << (ADDRESS_BITS - SEGMENT_SIZE.trailing_zeros());
+    const WORDS: usize = SEGMENTS / 64;
+    const MAP_BYTES: usize = WORDS * size_of::<u64>();
 
-static MAP: AtomicPtr<AtomicU64> = AtomicPtr::new(ptr::null_mut());
+    static MAP: AtomicPtr<AtomicU64> = AtomicPtr::new(ptr::null_mut());
 
-/// The word holding `p`'s bit and the bit's mask, if the map covers `p`.
-#[inline(always)]
-fn slot(p: *const u8) -> Option<(usize, u64)> {
-    let i = p.addr() / SEGMENT_SIZE;
-    (i < SEGMENTS).then(|| (i / 64, 1u64 << (i % 64)))
-}
-
-/// The map, reserved on first use.
-fn map() -> *mut AtomicU64 {
-    let m = MAP.load(Acquire);
-    if !m.is_null() {
-        return m;
+    /// The word holding `p`'s bit and the bit's mask, if the map covers `p`.
+    #[inline(always)]
+    fn slot(p: *const u8) -> Option<(usize, u64)> {
+        let i = p.addr() / SEGMENT_SIZE;
+        (i < SEGMENTS).then(|| (i / 64, 1u64 << (i % 64)))
     }
-    // SAFETY: a nonzero multiple of the page size.
-    let fresh = unsafe { os::reserve(MAP_BYTES) }
-        .unwrap_or_else(|| std::process::abort())
-        .as_ptr()
-        .cast::<AtomicU64>();
-    match MAP.compare_exchange(ptr::null_mut(), fresh, AcqRel, Acquire) {
-        Ok(_) => fresh,
-        Err(won) => {
-            // SAFETY: our own reservation, never published.
-            unsafe { os::unreserve(NonNull::new_unchecked(fresh.cast()), MAP_BYTES) };
-            won
+
+    /// The map, reserved on first use.
+    fn map() -> *mut AtomicU64 {
+        let m = MAP.load(Acquire);
+        if !m.is_null() {
+            return m;
+        }
+        // SAFETY: a nonzero multiple of the page size.
+        let fresh = unsafe { os::reserve(MAP_BYTES) }
+            .unwrap_or_else(|| std::process::abort())
+            .as_ptr()
+            .cast::<AtomicU64>();
+        match MAP.compare_exchange(ptr::null_mut(), fresh, AcqRel, Acquire) {
+            Ok(_) => fresh,
+            Err(won) => {
+                // SAFETY: our own reservation, never published.
+                unsafe { os::unreserve(NonNull::new_unchecked(fresh.cast()), MAP_BYTES) };
+                won
+            }
+        }
+    }
+
+    /// Marks the segment at `seg` as live.
+    pub(crate) fn mark(seg: *mut Segment) {
+        let Some((w, bit)) = slot(seg.cast()) else {
+            debug_assert!(false, "segment beyond the mapped address space");
+            return;
+        };
+        // SAFETY: `w < WORDS`; the map is zero-initialized atomics.
+        unsafe { (*map().add(w)).fetch_or(bit, Relaxed) };
+    }
+
+    /// Clears the mark of the segment at `seg`, before its memory goes away.
+    pub(crate) fn unmark(seg: *mut Segment) {
+        let m = MAP.load(Acquire);
+        if let (false, Some((w, bit))) = (m.is_null(), slot(seg.cast())) {
+            // SAFETY: `w < WORDS`.
+            unsafe { (*m.add(w)).fetch_and(!bit, Relaxed) };
+        }
+    }
+
+    /// Whether `p` lies in a live segment. Out-of-line and cold because
+    /// `is_small` handles ~98% of small blocks with a low-bits alignment test first;
+    /// keeping the bitmap lookup out of line keeps `free`'s fast path straight-line.
+    #[cfg(test)]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn is_segment(p: *const u8) -> bool {
+        let m = MAP.load(Acquire);
+        match (m.is_null(), slot(p)) {
+            // SAFETY: `w < WORDS`.
+            (false, Some((w, bit))) => unsafe { (*m.add(w)).load(Relaxed) & bit != 0 },
+            _ => false,
         }
     }
 }
 
-/// Marks the segment at `seg` as live.
-pub(crate) fn mark(seg: *mut Segment) {
-    let Some((w, bit)) = slot(seg.cast()) else {
-        debug_assert!(false, "segment beyond the mapped address space");
-        return;
-    };
-    // SAFETY: `w < WORDS`; the map is zero-initialized atomics.
-    unsafe { (*map().add(w)).fetch_or(bit, Relaxed) };
+#[cfg(not(feature = "std"))]
+mod imp {
+    use crate::segment::Segment;
+
+    // On bare metal without demand-paged virtual memory, reserving a 16-32 MiB
+    // sparse address-space bitmap is wasteful and unnecessary because
+    // `block_size` and `free_unsized` use `LARGE_OWNER_TAG` directly with zero
+    // `segmap` lookups.
+    #[inline(always)]
+    pub(crate) fn mark(_seg: *mut Segment) {}
+
+    #[inline(always)]
+    pub(crate) fn unmark(_seg: *mut Segment) {}
 }
 
-/// Clears the mark of the segment at `seg`, before its memory goes away.
-pub(crate) fn unmark(seg: *mut Segment) {
-    let m = MAP.load(Acquire);
-    if let (false, Some((w, bit))) = (m.is_null(), slot(seg.cast())) {
-        // SAFETY: `w < WORDS`.
-        unsafe { (*m.add(w)).fetch_and(!bit, Relaxed) };
-    }
-}
+#[cfg(all(test, feature = "std"))]
+pub(crate) use imp::is_segment;
+pub(crate) use imp::{mark, unmark};
 
-/// Whether `p` lies in a live segment. Out-of-line and cold because
-/// `is_small` handles ~98% of small blocks with a low-bits alignment test first;
-/// keeping the bitmap lookup out of line keeps `free`'s fast path straight-line.
-#[cfg(test)]
-#[cold]
-#[inline(never)]
-pub(crate) fn is_segment(p: *const u8) -> bool {
-    let m = MAP.load(Acquire);
-    match (m.is_null(), slot(p)) {
-        // SAFETY: `w < WORDS`.
-        (false, Some((w, bit))) => unsafe { (*m.add(w)).load(Relaxed) & bit != 0 },
-        _ => false,
-    }
-}
-
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
     use crate::LocalHeap;

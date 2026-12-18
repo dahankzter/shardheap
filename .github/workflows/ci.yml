@@ -83,3 +83,22 @@ jobs:
         with:
           targets: aarch64-unknown-linux-gnu
       - run: cargo check --workspace --target aarch64-unknown-linux-gnu
+
+  no-std:
+    name: Bare-metal no_std
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: x86_64-unknown-none, x86_64-unknown-uefi, aarch64-unknown-none
+      - run: |
+          cargo test --lib --no-default-features
+          cargo test --lib --no-default-features --features alloc
+          cargo check --no-default-features --target x86_64-unknown-none
+          cargo check --no-default-features --features alloc --target x86_64-unknown-none
+          cargo check --no-default-features --features alloc --target x86_64-unknown-uefi
+          cargo check --no-default-features --features alloc --target aarch64-unknown-none
+          cargo clippy --no-default-features --lib --tests -- -D warnings
+          RUSTDOCFLAGS="-D warnings" cargo doc --no-default-features --no-deps

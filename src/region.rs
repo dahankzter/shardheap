@@ -19,8 +19,10 @@ pub(crate) struct Region {
     /// Start of the mapping (1 MiB-aligned) and its length in bytes.
     base: NonNull<u8>,
     len: usize,
-    /// Bit `i` set: granule `i` is in use.
-    used: Box<[u64]>,
+    /// Bit `i` set: granule `i` is in use (OS-mapped bitmap, zero-alloc).
+    used: NonNull<u8>,
+    used_words: usize,
+    used_map_bytes: usize,
     granules: usize,
     /// Bytes currently handed out from the region.
     pub(crate) used_bytes: usize,
@@ -31,20 +33,47 @@ impl Region {
     /// huge pages when `huge` is true.
     pub(crate) fn map(len: usize, huge: Option<bool>) -> Option<Region> {
         let len = len.max(1).checked_next_multiple_of(SEGMENT_SIZE)?;
+        let granules = len / GRANULE;
+        let used_words = granules.div_ceil(64);
+        let used_map_bytes = (used_words.checked_mul(size_of::<u64>())?)
+            .max(1)
+            .checked_next_multiple_of(PAGE)?;
         // SAFETY: nonzero multiple of PAGE; power-of-two alignment >= PAGE.
         let base = unsafe { os::map_aligned(len, SEGMENT_SIZE)? };
+        // SAFETY: nonzero multiple of PAGE; PAGE alignment, zero-initialized.
+        let Some(used) = (unsafe { os::map_aligned(used_map_bytes, PAGE) }) else {
+            // SAFETY: `base` was just mapped above.
+            unsafe { os::unmap(base, len, SEGMENT_SIZE) };
+            return None;
+        };
         if let Some(huge) = huge {
             // SAFETY: the mapping was just created.
             unsafe { os::advise_huge(base, len, huge) };
         }
-        let granules = len / GRANULE;
         Some(Region {
             base,
             len,
-            used: vec![0u64; granules.div_ceil(64)].into_boxed_slice(),
+            used,
+            used_words,
+            used_map_bytes,
             granules,
             used_bytes: 0,
         })
+    }
+
+    #[inline]
+    fn words(&self) -> &[u64] {
+        // SAFETY: `self.used` is PAGE-aligned (`>= align_of::<u64>()`), zero-initialized,
+        // and spans at least `self.used_words * size_of::<u64>()` bytes.
+        unsafe { core::slice::from_raw_parts(self.used.as_ptr().cast::<u64>(), self.used_words) }
+    }
+
+    #[inline]
+    fn words_mut(&mut self) -> &mut [u64] {
+        // SAFETY: exclusively owned by `&mut self`; same layout invariants as `words`.
+        unsafe {
+            core::slice::from_raw_parts_mut(self.used.as_ptr().cast::<u64>(), self.used_words)
+        }
     }
 
     pub(crate) fn range(&self) -> NonNull<[u8]> {
@@ -57,15 +86,16 @@ impl Region {
     }
 
     fn is_free(&self, g: usize) -> bool {
-        self.used[g / 64] & (1 << (g % 64)) == 0
+        self.words()[g / 64] & (1 << (g % 64)) == 0
     }
 
     fn mark(&mut self, first: usize, n: usize, used: bool) {
+        let words = self.words_mut();
         for g in first..first + n {
             if used {
-                self.used[g / 64] |= 1 << (g % 64);
+                words[g / 64] |= 1 << (g % 64);
             } else {
-                self.used[g / 64] &= !(1 << (g % 64));
+                words[g / 64] &= !(1 << (g % 64));
             }
         }
     }
@@ -81,7 +111,7 @@ impl Region {
         let mut g = 0;
         while g + n <= self.granules {
             // Whole words of used granules are skipped quickly.
-            if step == 1 && g % 64 == 0 && self.used[g / 64] == !0 {
+            if step == 1 && g % 64 == 0 && self.words()[g / 64] == !0 {
                 g += 64;
                 continue;
             }
@@ -129,14 +159,17 @@ impl Region {
 
 impl Drop for Region {
     fn drop(&mut self) {
-        // SAFETY: the mapping made in `map`; the heap released every block first.
-        unsafe { os::unmap(self.base, self.len, SEGMENT_SIZE) }
+        // SAFETY: mappings made in `map`; the heap released every block first.
+        unsafe {
+            os::unmap(self.used, self.used_map_bytes, PAGE);
+            os::unmap(self.base, self.len, SEGMENT_SIZE);
+        }
     }
 }
 
 const _: () = assert!(SEGMENT_SIZE.is_multiple_of(GRANULE) && GRANULE.is_multiple_of(PAGE));
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
 
